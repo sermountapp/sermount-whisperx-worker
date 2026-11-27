@@ -106,7 +106,13 @@ def env(monkeypatch, tmp_path):
     fake = FakeWhisperX()
     monkeypatch.setitem(sys.modules, "whisperx", fake)
     whisper = FakeWhisperModel()
-    monkeypatch.setattr(handler, "_get_whisper", lambda: (whisper, "cpu", "int8"))
+    whisper_models = []
+
+    def fake_get_whisper(model=handler.WHISPER_MODEL):
+        whisper_models.append(model)
+        return (whisper, "cpu", "int8")
+
+    monkeypatch.setattr(handler, "_get_whisper", fake_get_whisper)
     loaded = []
 
     def fake_get_model(language="en"):
@@ -133,7 +139,8 @@ def env(monkeypatch, tmp_path):
         return d
 
     monkeypatch.setattr(handler.tempfile, "mkdtemp", mkdtemp)
-    return types.SimpleNamespace(fake=fake, whisper=whisper, made=made, loaded=loaded, downloads=downloads)
+    return types.SimpleNamespace(fake=fake, whisper=whisper, made=made, loaded=loaded, downloads=downloads,
+                                 whisper_models=whisper_models)
 
 
 def _job(engine, **extra):
@@ -328,7 +335,71 @@ def test_one_whisperx_subclass_model_serves_both_engines(monkeypatch):
     monkeypatch.setitem(sys.modules, "whisperx.asr", asr)
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "faster_whisper", None)  # importing it would fail the test
-    monkeypatch.setattr(handler, "_WHISPER", None)
+    monkeypatch.setattr(handler, "_WHISPERS", {})
     first = handler._get_whisper()
     assert isinstance(first[0], SubclassModel) and first[1:] == ("cpu", "int8")
     assert handler._get_whisper() is first and made == [(handler.WHISPER_DIR, "cpu", "int8")]
+    # v0.2.2: large-v2 is a second instance from its own directory, loaded on first ask.
+    v2 = handler._get_whisper("large-v2")
+    assert v2 is not first and handler._get_whisper("large-v2") is v2 and handler._get_whisper() is first
+    assert made == [(handler.WHISPER_DIR, "cpu", "int8"), (handler.WHISPER_DIR_V2, "cpu", "int8")]
+    assert handler.WHISPER_DIR.endswith("faster-whisper-large-v3")
+    assert handler.WHISPER_DIR_V2.endswith("faster-whisper-large-v2")
+
+
+# ── v0.2.2: the `model` option (the large-v2 checkpoint probe) ─────────────
+
+@pytest.mark.parametrize("engine", ["whisperx", "faster-whisper"])
+def test_default_job_loads_large_v3_only_and_says_so(env, engine):
+    out = handler.handler(_job(engine))
+    assert env.whisper_models == ["large-v3"]
+    assert out["model"] == "large-v3" and out["engine_id"] == f"{engine}/large-v3@v0.2.2"
+    assert out["settings"]["model"] == "large-v3"
+
+
+@pytest.mark.parametrize("engine", ["whisperx", "faster-whisper"])
+def test_a_large_v2_job_loads_v2_and_every_field_says_so(env, engine):
+    out = handler.handler(_job(engine, options={"model": "large-v2"}))
+    assert out["transcribed"] is True
+    assert env.whisper_models == ["large-v2"]
+    assert out["model"] == "large-v2" and out["engine_id"] == f"{engine}/large-v2@v0.2.2"
+    assert out["settings"]["model"] == "large-v2"
+
+
+def test_the_model_option_changes_only_the_weights(env):
+    """Same decoding call with v2 as with v3: only the checkpoint differs."""
+    handler.handler(_job("faster-whisper", options={"condition_on_previous_text": False}))
+    handler.handler(_job("faster-whisper", options={"condition_on_previous_text": False, "model": "large-v2"}))
+    assert env.whisper.calls[0] == env.whisper.calls[1]
+    handler.handler(_job("whisperx", options={"vad_onset": 0.3, "vad_offset": 0.2}))
+    handler.handler(_job("whisperx", options={"vad_onset": 0.3, "vad_offset": 0.2, "model": "large-v2"}))
+    a, b = env.fake.load_model_calls
+    assert a["arch"] == "large-v3" and b["arch"] == "large-v2"
+    assert {k: v for k, v in a.items() if k != "arch"} == {k: v for k, v in b.items() if k != "arch"}
+    assert env.fake.transcribe_calls[0] == env.fake.transcribe_calls[1]
+    assert env.whisper_models == ["large-v3", "large-v2", "large-v3", "large-v2"]
+
+
+def test_a_default_job_is_unchanged_from_v021_apart_from_the_model_echo(env):
+    out = handler.handler(_job("faster-whisper"))
+    assert env.whisper.calls == [{"language": "en", "beam_size": 5, "word_timestamps": True, "vad_filter": True,
+                                  "condition_on_previous_text": True, "hallucination_silence_threshold": None,
+                                  "compression_ratio_threshold": 2.4}]
+    assert out["model"] == handler.WHISPER_MODEL == "large-v3"
+
+
+@pytest.mark.parametrize("engine", ["whisperx", "faster-whisper"])
+@pytest.mark.parametrize("value", ["large-v1", "large", "LARGE-V2", "large-v3-turbo", "", None, 2, True, ["large-v2"]])
+def test_any_other_model_value_is_refused(env, engine, value):
+    out = handler.handler(_job(engine, options={"model": value}))
+    assert out["transcribed"] is False and out["reason"] == "options"
+    assert env.whisper_models == [] and env.made == []
+
+
+def test_align_mode_ignores_the_model_option_and_never_loads_whisper(monkeypatch):
+    def boom(model="large-v3"):
+        raise AssertionError("alignment must not load a transcription model")
+
+    monkeypatch.setattr(handler, "_get_whisper", boom)
+    assert handler.validate_input  # align mode's validator is unchanged and has no model option
+    assert "model" not in handler.validate_input.__code__.co_varnames

@@ -75,6 +75,14 @@ Input:
 | `faster-whisper` | `condition_on_previous_text` | `true` | `true` / `false` (v0.2.1) |
 | `faster-whisper` | `hallucination_silence_threshold` | `null` (off) | seconds 0.5..10.0, or `null` (v0.2.1) |
 | `faster-whisper` | `compression_ratio_threshold` | 2.4 | 0.5..5.0 (v0.2.1) |
+| both | `model` | `"large-v3"` | `"large-v3"` / `"large-v2"` (v0.2.2) |
+
+`model` (v0.2.2) picks the checkpoint and nothing else: every decoding setting above is
+the same for either value. It exists for one bake-off question: whisper-1 is large-v2 behind
+OpenAI's decoding, and every open run before v0.2.2 used large-v3, so a large-v2 run on this
+worker separates "the checkpoint" from "OpenAI's pipeline". `engine_id`, `model` and
+`settings.model` all name the checkpoint that ran (`whisperx/large-v2@v0.2.2`). A job without
+`model` behaves exactly as v0.2.1 did; the only output difference is `settings.model`.
 
 Output (the handler never raises; failures come back as `transcribed: false`):
 
@@ -96,7 +104,20 @@ Output (the handler never raises; failures come back as `transcribed: false`):
 
 ### The two engines
 
-Both load the same weights: `Systran/faster-whisper-large-v3` (MIT), revision
+Both engines load the same weights for a given job. Two checkpoints are baked:
+
+| `model` | Repo (MIT) | Revision | `model.bin` | Directory |
+|---|---|---|---|---|
+| `large-v3` (default) | `Systran/faster-whisper-large-v3` | `edaa852ec7e145841d8ffdb056a99866b5f0a478` | 3,087,284,237 B, sha256 `69f74147…d4f1` | `/models/faster-whisper-large-v3` |
+| `large-v2` (v0.2.2) | `Systran/faster-whisper-large-v2` | `f0fe81560cb8b68660e564f55dd99207059c092e` | 3,086,912,962 B, sha256 `bf2a9746…333a` | `/models/faster-whisper-large-v2` |
+
+Each is loaded on the first job that asks for it and then kept for the worker; a worker that
+only ever sees large-v3 never loads v2. large-v2's directory has no `preprocessor_config.json`,
+so faster-whisper keeps its default 80 mel bins (large-v2's; v3 reads 128 from its config),
+and whisperx's batched pipeline reads the same value (`feat_kwargs["feature_size"]`, falling
+back to 80).
+
+The large-v3 weights: `Systran/faster-whisper-large-v3` (MIT), revision
 `edaa852ec7e145841d8ffdb056a99866b5f0a478`, `model.bin` sha256 `69f74147…d4f1`, baked at
 build time into `/models/faster-whisper-large-v3`. float16 on GPU, int8 on CPU. A difference
 between the two engines is the pipeline, not the model.
@@ -200,6 +221,13 @@ timeout sized to a full sermon. A push to `main` builds and redeploys the endpoi
 tracks `main` (see "Shipping a new version"), so decide which branch each endpoint tracks
 before v0.2.0 reaches `main`. The image grows by about 3.4 GB (large-v3 plus the Spanish
 aligner), which every cold start and every build pays.
+
+**v0.2.2 (large-v2 baked as well):** about +3.1 GB on the image, which every build and cold
+start of an endpoint built from this branch pays. `download_models.py` is shared with the live
+aligner's `Dockerfile`, so the v2 bake would reach the LIVE image too, but only if this branch
+reaches `main`; the live endpoint tracks `main` and this lane never merges there.
+v0.2.2 RunPod build on `sermount-whisperx-trial`: _not run yet_ (record time and size here;
+the same 25-minute rule as the NeMo image: past 25 minutes, two-stage build before any retry).
 
 The trial endpoint exists: `sermount-whisperx-trial`, cloned from the live endpoint and built
 from branch `feat/transcribe-mode` @ `761ae25`. The live endpoint still tracks `main`.
@@ -326,6 +354,24 @@ runs or compute types, so it is not evidence either way.
 2.26-3.52 s (1.26 s, swallowing the pause before it), where the wav2vec2 aligner gave
 3.548-3.788 s (0.24 s); and "And" at 0.0 where the aligner gave 0.421. So whichever engine
 wins on text, Edit Mode's word timings keep coming from the aligner (align mode).
+
+v0.2.2 ran for real (no mocks) on 2026-11-27: `docker build -f Dockerfile` locally in 17.5 min
+(pip 326 s, bake 238 s with BOTH sha256 asserts passing, export 476 s; the weights layer went
+from about 3.9 to 6.95 GB), then jobs in that image with `--network none`, jfk served on
+loopback, CPU int8 (amd64 emulation, so times only show it runs):
+
+| Job | Result |
+|---|---|
+| whisperx, default | `whisperx/large-v3@v0.2.2`, 22 words, 22 scored, text exact |
+| whisperx, `model: large-v2` | `whisperx/large-v2@v0.2.2`, 22 words, 22 scored, text exact |
+| faster-whisper, default | `faster-whisper/large-v3@v0.2.2`, 22 words, text exact |
+| faster-whisper, `model: large-v2` | `faster-whisper/large-v2@v0.2.2`, 22 words, text exact |
+| `model: large-v1` | `reason: "options"` |
+| align job carrying a stray `model` key | aligned, `WAV2VEC2_ASR_BASE_960H` (align mode ignores it) |
+
+The loaded models read back n_mels 128 (v3) and 80 (v2), with v2's `feat_kwargs` empty, as
+the source said. No temp dir was left. The captured log held no transcript word and no part
+of the URL.
 
 ## NeMo trial image
 

@@ -17,8 +17,9 @@ output holds exactly the input's "i" values in input order. A word the aligner
 cannot time keeps its incoming times and gets "score": null.
 
 TRANSCRIBE ("mode": "transcribe"): speech to text with word timings, for the
-transcription bake-off. Two engines on the same baked faster-whisper large-v3
-weights, so a difference between them is the pipeline, not the model:
+transcription bake-off. Two engines on the same baked faster-whisper weights, so
+a difference between them is the pipeline, not the model. The weights are
+large-v3 unless the job's `model` option says "large-v2" (v0.2.2; both baked):
 
     {"mode": "transcribe", "audio_url": "https://...", "language": "en"|"es",
      "engine": "whisperx"|"faster-whisper", "options": {...}}   # options: per engine, bounded
@@ -34,7 +35,7 @@ weights, so a difference between them is the pipeline, not the model:
 
 Output: {"transcribed": true|false, "reason": ..., "language": ...,
          "segments": [{"start","end","text"}], "words": [{"w","start","end","score"}],
-         "engine": ..., "engine_id": "<engine>/large-v3@<image_tag>",
+         "engine": ..., "engine_id": "<engine>/<model>@<image_tag>", "model": "<model>",
          "settings": {...every effective setting...}, "versions": {...}, counts}
 
 Unlike alignment, a transcribe result CARRIES TEXT (that is what it is for).
@@ -53,7 +54,7 @@ import time
 
 import requests
 
-IMAGE_TAG = "v0.2.1"  # bump with every GitHub release; see README "Cutting a release"
+IMAGE_TAG = "v0.2.2"  # bump with every GitHub release; see README "Cutting a release"
 
 # The torchaudio bundles whisperx 3.8.6 maps each language to
 # (whisperx/alignment.py DEFAULT_ALIGN_MODELS_TORCH); both baked by download_models.py.
@@ -62,10 +63,14 @@ ALIGN_MODEL = ALIGN_MODELS["en"]
 MODEL_DIR = os.environ.get("MODEL_DIR", "/models")
 SUPPORTED_LANGUAGES = set(ALIGN_MODELS)
 
-# Transcribe mode. One set of weights for both engines, baked as a plain
-# directory (download_models.py pins the Hub revision and sha256).
-WHISPER_MODEL = "large-v3"
+# Transcribe mode. Both engines load the same weights, chosen per job by the
+# `model` option: large-v3 (the default, unchanged since v0.2.0) or large-v2
+# (v0.2.2, the bake-off's checkpoint probe: whisper-1 is large-v2). Each is baked
+# as a plain directory (download_models.py pins Hub revision and sha256).
+WHISPER_MODEL = "large-v3"  # the default
 WHISPER_DIR = os.environ.get("WHISPER_DIR", os.path.join(MODEL_DIR, "faster-whisper-large-v3"))
+WHISPER_DIR_V2 = os.environ.get("WHISPER_DIR_V2", os.path.join(MODEL_DIR, "faster-whisper-large-v2"))
+WHISPER_DIRS = {"large-v3": WHISPER_DIR, "large-v2": WHISPER_DIR_V2}
 ENGINES = ("whisperx", "faster-whisper")
 
 # whisperx batched path. chunk_size / vad_onset / vad_offset are whisperx 3.8.6's
@@ -96,8 +101,13 @@ FASTER_WHISPER_DEFAULTS = {"condition_on_previous_text": True, "hallucination_si
 FASTER_WHISPER_BOUNDS = {"condition_on_previous_text": (bool, None, None),
                          "hallucination_silence_threshold": ("float_or_none", 0.5, 10.0),
                          "compression_ratio_threshold": (float, 0.5, 5.0)}
-OPTION_SPECS = {"whisperx": (WHISPERX_DEFAULTS, WHISPERX_BOUNDS),
-                "faster-whisper": (FASTER_WHISPER_DEFAULTS, FASTER_WHISPER_BOUNDS)}
+# v0.2.2: one option common to both engines, the checkpoint. Only the weights
+# change; every decoding setting stays as above.
+MODEL_DEFAULTS = {"model": WHISPER_MODEL}
+MODEL_BOUNDS = {"model": ("choice", tuple(WHISPER_DIRS), None)}
+OPTION_SPECS = {"whisperx": ({**WHISPERX_DEFAULTS, **MODEL_DEFAULTS}, {**WHISPERX_BOUNDS, **MODEL_BOUNDS}),
+                "faster-whisper": ({**FASTER_WHISPER_DEFAULTS, **MODEL_DEFAULTS},
+                                   {**FASTER_WHISPER_BOUNDS, **MODEL_BOUNDS})}
 SAMPLE_RATE = 16000
 
 MAX_SEGMENT_SECS = 30.0
@@ -127,7 +137,7 @@ log.setLevel(logging.INFO)
 log.propagate = False
 
 _MODELS = {}  # language -> (align_model, metadata, device), loaded once per worker
-_WHISPER = None  # (faster_whisper.WhisperModel, device, compute_type), loaded on first transcribe
+_WHISPERS = {}  # model -> (whisperx.asr.WhisperModel, device, compute_type), each loaded on first use
 
 
 class AlignError(Exception):
@@ -451,6 +461,10 @@ def validate_transcribe_input(job_input):
 
 def _bounded(value, kind, lo, hi):
     """One option value checked against its kind and bounds, or TranscribeError."""
+    if kind == "choice":
+        if not isinstance(value, str) or value not in lo:
+            raise TranscribeError("options")
+        return value
     if kind is bool:
         if not isinstance(value, bool):
             raise TranscribeError("options")
@@ -469,26 +483,29 @@ def _bounded(value, kind, lo, hi):
     return value
 
 
-def _get_whisper():
-    """faster-whisper large-v3 from the baked directory, loaded on the first
-    transcribe job only, so an alignment-only worker never holds it.
+def _get_whisper(model=WHISPER_MODEL):
+    """faster-whisper `model` (large-v3 or large-v2) from its baked directory,
+    loaded on the first transcribe job that asks for it, so an alignment-only
+    worker holds neither and a worker that only sees large-v3 never loads v2.
 
     whisperx.asr.WhisperModel, not faster_whisper.WhisperModel: whisperx's
     batched pipeline calls generate_segment_batched, which only the whisperx
     subclass has (a plain faster-whisper model fails with AttributeError, found
     on the first real run). The subclass's one other override, encode(), is
     faster-whisper 1.2.1's encode line for line, so its inherited transcribe()
-    is the unmodified sequential path. One instance serves both engines."""
-    global _WHISPER
-    if _WHISPER is None:
+    is the unmodified sequential path. One instance per model serves both
+    engines. large-v2's directory has no preprocessor_config.json, so
+    faster-whisper's FeatureExtractor keeps its default 80 mel bins, which is
+    large-v2's (v3 reads 128 from its config)."""
+    if model not in _WHISPERS:
         import torch
         from whisperx.asr import WhisperModel
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
         compute_type = "float16" if device == "cuda" else "int8"
-        model = WhisperModel(WHISPER_DIR, device=device, compute_type=compute_type)
-        _WHISPER = (model, device, compute_type)
-    return _WHISPER
+        instance = WhisperModel(WHISPER_DIRS[model], device=device, compute_type=compute_type)
+        _WHISPERS[model] = (instance, device, compute_type)
+    return _WHISPERS[model]
 
 
 def _versions():
@@ -536,9 +553,9 @@ def transcribe_whisperx(audio, language, options):
     """Batched: pyannote VAD chunks -> one decode per chunk -> wav2vec2 alignment."""
     import whisperx
 
-    whisper, device, compute_type = _get_whisper()
+    whisper, device, compute_type = _get_whisper(options["model"])
     pipeline = whisperx.load_model(
-        WHISPER_MODEL, device, compute_type=compute_type, language=language, model=whisper,
+        options["model"], device, compute_type=compute_type, language=language, model=whisper,
         vad_method="pyannote",
         vad_options={"chunk_size": options["chunk_size"], "vad_onset": options["vad_onset"],
                      "vad_offset": options["vad_offset"]},
@@ -579,8 +596,8 @@ def transcribe_faster_whisper(audio, language, options=None):
     """Sequential: Silero VAD drops silence, then window-by-window decoding with
     word timestamps from Whisper itself. No wav2vec2 pass. `options` are the
     validated FASTER_WHISPER_DEFAULTS keys; every one is passed explicitly."""
-    options = dict(FASTER_WHISPER_DEFAULTS, **(options or {}))
-    whisper, _device, compute_type = _get_whisper()
+    options = {**FASTER_WHISPER_DEFAULTS, **MODEL_DEFAULTS, **(options or {})}
+    whisper, _device, compute_type = _get_whisper(options["model"])
     t0 = time.monotonic()
     seg_iter, _info = whisper.transcribe(
         audio, language=language, beam_size=FASTER_WHISPER_SETTINGS["beam_size"],
@@ -652,8 +669,8 @@ def run_transcribe(job_input):
             "transcribed": True,
             "reason": None,
             "engine": engine,
-            "engine_id": f"{engine}/{WHISPER_MODEL}@{IMAGE_TAG}",
-            "model": WHISPER_MODEL,
+            "engine_id": f"{engine}/{options['model']}@{IMAGE_TAG}",
+            "model": options["model"],
             "language": language,
             "segments": segments,
             "words": words,

@@ -169,7 +169,7 @@ def test_language_defaults_to_english(env):
 
 
 def test_input_without_mode_is_alignment_and_never_loads_whisper(env, monkeypatch):
-    def boom():
+    def boom(model="large-v3"):
         raise AssertionError("alignment must not load the transcription model")
 
     monkeypatch.setattr(handler, "_get_whisper", boom)
