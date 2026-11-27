@@ -62,7 +62,7 @@ Input:
 ```
 
 - `language` is required, `en` or `es`, and pinned (never detected).
-- `engine` is required: `whisperx` or `faster-whisper`.
+- `engine` is required: `whisperx`, `faster-whisper` or (v0.2.3) `openai-whisper`.
 - `options` is optional. Each key overrides one default below, within bounds; a key the
   engine does not take, or a value out of bounds, is `reason: "options"`. The effective
   values come back in `settings`.
@@ -76,6 +76,10 @@ Input:
 | `faster-whisper` | `hallucination_silence_threshold` | `null` (off) | seconds 0.5..10.0, or `null` (v0.2.1) |
 | `faster-whisper` | `compression_ratio_threshold` | 2.4 | 0.5..5.0 (v0.2.1) |
 | both | `model` | `"large-v3"` | `"large-v3"` / `"large-v2"` (v0.2.2) |
+| `openai-whisper` | `model` | `"large-v2"` | `"large-v2"` only (v0.2.3) |
+| `openai-whisper` | `beam_size` | `null` (greedy) | `null` or integer 1..5 (v0.2.3) |
+| `openai-whisper` | `best_of` | `null` | `null` or integer 1..5 (v0.2.3) |
+| `openai-whisper` | `condition_on_previous_text` | `true` | `true` / `false` (v0.2.3) |
 
 `model` (v0.2.2) picks the checkpoint and nothing else: every decoding setting above is
 the same for either value. It exists for one bake-off question: whisper-1 is large-v2 behind
@@ -110,6 +114,12 @@ Both engines load the same weights for a given job. Two checkpoints are baked:
 |---|---|---|---|---|
 | `large-v3` (default) | `Systran/faster-whisper-large-v3` | `edaa852ec7e145841d8ffdb056a99866b5f0a478` | 3,087,284,237 B, sha256 `69f74147…d4f1` | `/models/faster-whisper-large-v3` |
 | `large-v2` (v0.2.2) | `Systran/faster-whisper-large-v2` | `f0fe81560cb8b68660e564f55dd99207059c092e` | 3,086,912,962 B, sha256 `bf2a9746…333a` | `/models/faster-whisper-large-v2` |
+
+The reference decoder's checkpoint (v0.2.3) is not on the Hub: `large-v2.pt` from OpenAI's
+CDN, `https://openaipublic.azureedge.net/main/whisper/models/81f7c96c…e524/large-v2.pt`
+(the path segment is its sha256, the URL openai-whisper 20250625 pins in `_MODELS`),
+3,086,999,982 B, baked to `/models/openai-whisper/large-v2.pt` with a size and sha256
+assert. It loads on the first `openai-whisper` job (fp32 weights, about 6.2 GB on the GPU; inference in fp16).
 
 Each is loaded on the first job that asks for it and then kept for the worker; a worker that
 only ever sees large-v3 never loads v2. large-v2's directory has no `preprocessor_config.json`,
@@ -175,6 +185,32 @@ so a job without `options` decodes exactly as v0.2.0 did:
 If loops survive `condition_on_previous_text: false`, the next variant is WHC's "E2" re-decode
 (not ported).
 
+**`openai-whisper` is the REFERENCE decoder** (v0.2.3, openai-whisper 20250625, the
+bake-off's reference-decoder probe): OpenAI's own Python package on the original PyTorch
+large-v2 checkpoint, the decoder the `whisper-1` API descends from. No CTranslate2, no VAD:
+
+1. 30 s windows walked in order, each prompted with the previous window's text
+   (`condition_on_previous_text`), the package's temperature fallback
+   `(0.0, 0.2, 0.4, 0.6, 0.8, 1.0)` triggered by `compression_ratio_threshold` 2.4 or
+   `logprob_threshold` -1.0, `no_speech_threshold` 0.6. fp16 on CUDA, fp32 on CPU.
+2. Word times by DTW over the cross-attention of large-v2's alignment heads
+   (`word_timestamps=True`); `score` is the word probability. The checkpoint is loaded by
+   path, which in openai-whisper leaves the alignment heads unset, so the handler sets
+   them explicitly from the package's own `_ALIGNMENT_HEADS["large-v2"]`.
+3. Only four options are bounded (table above). `beam_size`/`best_of` `null` is the
+   Python API default (greedy); `5`/`5` is the package CLI's default. Every other setting
+   is the installed package's own default, read from `whisper.transcribe`'s signature at
+   run time and echoed in `settings` (`temperature`, the thresholds,
+   `hallucination_silence_threshold`, `clip_timestamps`, ...).
+4. `settings` also carries the evidence the probe is after: `fallback_segments` (segments
+   decoded at temperature > 0), `compression_ratio_max`, `avg_logprob_min`.
+
+It is decoded from the same 16 kHz float32 array as the other engines
+(`whisperx.load_audio` runs the identical ffmpeg command and scaling as
+`whisper.audio.load_audio`). `verbose=None`, so the package prints nothing (no progress
+bar, no language line: the language is always given). `versions` for this engine reports
+`openai-whisper`, `torch` and `numba`.
+
 Part B makes both paths runnable. It decides nothing: the bake-off's Part C measures missing
 words for each against hand-checked reference transcripts.
 
@@ -226,6 +262,12 @@ aligner), which every cold start and every build pays.
 start of an endpoint built from this branch pays. `download_models.py` is shared with the live
 aligner's `Dockerfile`, so the v2 bake would reach the LIVE image too, but only if this branch
 reaches `main`; the live endpoint tracks `main` and this lane never merges there.
+**v0.2.3 (the reference decoder):** about +3.1 GB more (`large-v2.pt`) plus about 0.2 GB of
+packages, so roughly 19.7 GB. Reference decoding is sequential and slow next to
+faster-whisper: minutes, not seconds, for a 15-minute sermon (beam 5 / best_of 5 slower
+still), so the trial endpoint's **execution timeout is 3600 s** from v0.2.3 (was 1200 s).
+v0.2.3 RunPod build on `sermount-whisperx-trial`: _not run yet_ (record time and size here,
+same 25-minute rule).
 v0.2.2 RunPod build on `sermount-whisperx-trial`: _not run yet_ (record time and size here;
 the same 25-minute rule as the NeMo image: past 25 minutes, two-stage build before any retry).
 
@@ -372,6 +414,24 @@ loopback, CPU int8 (amd64 emulation, so times only show it runs):
 The loaded models read back n_mels 128 (v3) and 80 (v2), with v2's `feat_kwargs` empty, as
 the source said. No temp dir was left. The captured log held no transcript word and no part
 of the URL.
+
+v0.2.3 ran for real (no mocks) on 2026-11-27: `docker build -f Dockerfile` locally in 21.4 min
+(pip 321 s with `pip check` clean on the new pins and the openai-whisper sdist build; bake
+378 s, all three checkpoints' size/sha256 asserts passing; export 581 s; layers 8.4 GB packages
++ 10 GB weights). Then `openai-whisper` on jfk with `--network none`, CPU fp32 (amd64 emulation;
+large-v2 in fp32 peaks around 10 GB on load, so Docker needed 12 GB):
+
+| Profile | Result |
+|---|---|
+| default (greedy) | `openai-whisper/large-v2@v0.2.3`, 22 words, 22 scored, text exact, fallback_segments 0 |
+| `beam_size 5, best_of 5` (CLI) | 22 words, 22 scored, text exact, fallback_segments 0 |
+| `condition_on_previous_text false` | 22 words, 22 scored, text exact, fallback_segments 0 |
+
+The loaded model's alignment-head mask equals the package's decoded large-v2 table exactly (23
+heads), not the 320-head default a load by path would have left. `settings` echoed the installed
+package's defaults (temperature tuple, 2.4 / -1.0 / 0.6). No temp dir left; the captured log held
+no transcript word and no part of the URL. On the GPU the weights stay fp32 (about 6.2 GB;
+fp16 is applied per operation), so the 24 GB tier has room.
 
 ## NeMo trial image
 
@@ -572,6 +632,10 @@ docker buildx build --platform linux/amd64 -t ghcr.io/sermountapp/sermount-whisp
 - Base image: `runpod/base:1.4.0-cuda1281-ubuntu2204`, pinned by digest in the Dockerfile.
 - Python 3.11 venv, every package pinned in `requirements.txt` and installed with
   `--no-deps`, then `pip check`. The lock was resolved for linux/amd64 + Python 3.11 from
-  `whisperx==3.8.6 torch==2.8.0 torchaudio==2.8.0 runpod==1.12.0 requests`.
+  `whisperx==3.8.6 torch==2.8.0 torchaudio==2.8.0 runpod==1.12.0 requests`. v0.2.3 added
+  `openai-whisper==20250625` (an sdist, built at image build) and its dependencies not
+  already pinned: `more-itertools==11.2.1`, `numba==0.68.1`, `llvmlite==0.50.0`,
+  `tiktoken==0.14.0`. Resolved against the whole lock with nothing else moving.
+  `tiktoken` reads Whisper's vocabulary from files inside the package, never the network.
 - To change a version, re-resolve the whole lock the same way (in a `python:3.11-slim`
   linux/amd64 container with `pip install --dry-run --report`), never by hand-editing one line.

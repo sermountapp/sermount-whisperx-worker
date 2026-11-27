@@ -22,7 +22,7 @@ a difference between them is the pipeline, not the model. The weights are
 large-v3 unless the job's `model` option says "large-v2" (v0.2.2; both baked):
 
     {"mode": "transcribe", "audio_url": "https://...", "language": "en"|"es",
-     "engine": "whisperx"|"faster-whisper", "options": {...}}   # options: per engine, bounded
+     "engine": "whisperx"|"faster-whisper"|"openai-whisper", "options": {...}}   # per engine, bounded
 
     whisperx       = BATCHED. Pyannote VAD cuts the audio into chunks of at most
                      `chunk_size` s, each chunk is decoded once (no temperature
@@ -32,6 +32,13 @@ large-v3 unless the job's `model` option says "large-v2" (v0.2.2; both baked):
                      speech is decoded window by window with the previous text as
                      context and the temperature fallback on; word times come from
                      Whisper's own cross-attention.
+    openai-whisper = REFERENCE (v0.2.3). OpenAI's own decoder (openai-whisper
+                     20250625) on the original PyTorch large-v2 checkpoint:
+                     30 s windows, previous-window prompt, temperature fallback
+                     on compression ratio / log-prob, no VAD; word times by DTW
+                     over the cross-attention of large-v2's alignment heads.
+                     Every setting is the package default except the four
+                     bounded options; the bake-off's reference-decoder probe.
 
 Output: {"transcribed": true|false, "reason": ..., "language": ...,
          "segments": [{"start","end","text"}], "words": [{"w","start","end","score"}],
@@ -54,7 +61,7 @@ import time
 
 import requests
 
-IMAGE_TAG = "v0.2.2"  # bump with every GitHub release; see README "Cutting a release"
+IMAGE_TAG = "v0.2.3"  # bump with every GitHub release; see README "Cutting a release"
 
 # The torchaudio bundles whisperx 3.8.6 maps each language to
 # (whisperx/alignment.py DEFAULT_ALIGN_MODELS_TORCH); both baked by download_models.py.
@@ -71,7 +78,11 @@ WHISPER_MODEL = "large-v3"  # the default
 WHISPER_DIR = os.environ.get("WHISPER_DIR", os.path.join(MODEL_DIR, "faster-whisper-large-v3"))
 WHISPER_DIR_V2 = os.environ.get("WHISPER_DIR_V2", os.path.join(MODEL_DIR, "faster-whisper-large-v2"))
 WHISPER_DIRS = {"large-v3": WHISPER_DIR, "large-v2": WHISPER_DIR_V2}
-ENGINES = ("whisperx", "faster-whisper")
+ENGINES = ("whisperx", "faster-whisper", "openai-whisper")
+# openai-whisper (v0.2.3): the original large-v2.pt, baked by download_models.py
+# (URL pinned, sha256 checked).
+OPENAI_WHISPER_PATH = os.environ.get(
+    "OPENAI_WHISPER_PATH", os.path.join(MODEL_DIR, "openai-whisper", "large-v2.pt"))
 
 # whisperx batched path. chunk_size / vad_onset / vad_offset are whisperx 3.8.6's
 # own defaults (asr.py load_model default_vad_options, FasterWhisperPipeline.transcribe
@@ -105,9 +116,17 @@ FASTER_WHISPER_BOUNDS = {"condition_on_previous_text": (bool, None, None),
 # change; every decoding setting stays as above.
 MODEL_DEFAULTS = {"model": WHISPER_MODEL}
 MODEL_BOUNDS = {"model": ("choice", tuple(WHISPER_DIRS), None)}
+# v0.2.3 openai-whisper: four options, every other setting the package's own
+# default. beam_size / best_of None = the Python API default (greedy at
+# temperature 0); 5 / 5 = the package CLI's defaults.
+OPENAI_WHISPER_DEFAULTS = {"model": "large-v2", "beam_size": None, "best_of": None,
+                           "condition_on_previous_text": True}
+OPENAI_WHISPER_BOUNDS = {"model": ("choice", ("large-v2",), None), "beam_size": ("int_or_none", 1, 5),
+                         "best_of": ("int_or_none", 1, 5), "condition_on_previous_text": (bool, None, None)}
 OPTION_SPECS = {"whisperx": ({**WHISPERX_DEFAULTS, **MODEL_DEFAULTS}, {**WHISPERX_BOUNDS, **MODEL_BOUNDS}),
                 "faster-whisper": ({**FASTER_WHISPER_DEFAULTS, **MODEL_DEFAULTS},
-                                   {**FASTER_WHISPER_BOUNDS, **MODEL_BOUNDS})}
+                                   {**FASTER_WHISPER_BOUNDS, **MODEL_BOUNDS}),
+                "openai-whisper": (OPENAI_WHISPER_DEFAULTS, OPENAI_WHISPER_BOUNDS)}
 SAMPLE_RATE = 16000
 
 MAX_SEGMENT_SECS = 30.0
@@ -138,6 +157,7 @@ log.propagate = False
 
 _MODELS = {}  # language -> (align_model, metadata, device), loaded once per worker
 _WHISPERS = {}  # model -> (whisperx.asr.WhisperModel, device, compute_type), each loaded on first use
+_OPENAI_WHISPER = None  # (whisper.model.Whisper, device), loaded on the first openai-whisper job
 
 
 class AlignError(Exception):
@@ -469,10 +489,10 @@ def _bounded(value, kind, lo, hi):
         if not isinstance(value, bool):
             raise TranscribeError("options")
         return value
-    if kind == "float_or_none":
+    if kind in ("float_or_none", "int_or_none"):
         if value is None:
             return None
-        kind = float
+        kind = float if kind == "float_or_none" else int
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TranscribeError("options")
     if kind is int and value != int(value):
@@ -508,11 +528,11 @@ def _get_whisper(model=WHISPER_MODEL):
     return _WHISPERS[model]
 
 
-def _versions():
+def _versions(names=("whisperx", "faster-whisper", "ctranslate2", "torch")):
     from importlib import metadata
 
     out = {}
-    for name in ("whisperx", "faster-whisper", "ctranslate2", "torch"):
+    for name in names:
         try:
             out[name] = metadata.version(name)
         except metadata.PackageNotFoundError:
@@ -625,6 +645,85 @@ def transcribe_faster_whisper(audio, language, options=None):
     return segments, words, settings, stats
 
 
+def _get_openai_whisper():
+    """OpenAI's reference Whisper on the baked large-v2.pt, loaded once per worker
+    on the first openai-whisper job. Loading by PATH leaves the model without its
+    alignment heads (openai-whisper 20250625 __init__.py:141; only a load by name
+    sets them, :156-157), and those heads drive word_timestamps' DTW, so they are
+    set explicitly from the package's own table."""
+    global _OPENAI_WHISPER
+    if _OPENAI_WHISPER is None:
+        import torch
+        import whisper
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        model = whisper.load_model(OPENAI_WHISPER_PATH, device=device)
+        model.set_alignment_heads(whisper._ALIGNMENT_HEADS["large-v2"])
+        _OPENAI_WHISPER = (model, device)
+    return _OPENAI_WHISPER
+
+
+def _package_defaults(fn, names):
+    """The installed package's own defaults, read from its signature so
+    `settings` reports what actually ran, not what this file believes."""
+    import inspect
+
+    params = inspect.signature(fn).parameters
+    out = {}
+    for n in names:
+        value = params[n].default
+        out[n] = list(value) if isinstance(value, tuple) else value
+    return out
+
+
+def transcribe_openai_whisper(audio, language, options):
+    """Reference: whisper.transcribe with the package defaults. `audio` is the
+    16 kHz float32 array whisperx.load_audio made, which is byte-for-byte what
+    whisper.audio.load_audio makes (the same ffmpeg command and scaling)."""
+    import whisper
+
+    model, device = _get_openai_whisper()
+    decode = {k: options[k] for k in ("beam_size", "best_of") if options[k] is not None}
+    t0 = time.monotonic()
+    result = model.transcribe(
+        audio, language=language, task="transcribe", word_timestamps=True,
+        condition_on_previous_text=options["condition_on_previous_text"], verbose=None, **decode,
+    )
+    transcribe_ms = int((time.monotonic() - t0) * 1000)
+
+    segments, words = [], []
+    temps, ratios, logprobs = [], [], []
+    for seg in result.get("segments") or []:
+        temps.append(_num(seg.get("temperature")) or 0.0)
+        if _num(seg.get("compression_ratio")) is not None:
+            ratios.append(_num(seg.get("compression_ratio")))
+        if _num(seg.get("avg_logprob")) is not None:
+            logprobs.append(_num(seg.get("avg_logprob")))
+        text = (seg.get("text") or "").strip()
+        if not text:
+            continue
+        segments.append({"start": round(float(seg["start"]), 3), "end": round(float(seg["end"]), 3), "text": text})
+        for w in seg.get("words") or []:
+            token = (w.get("word") or "").strip()
+            start, end = _num(w.get("start")), _num(w.get("end"))
+            if not token or start is None or end is None:
+                continue
+            prob = _num(w.get("probability"))
+            words.append({"w": token, "start": round(start, 3), "end": round(end, 3),
+                          "score": None if prob is None else round(prob, 3)})
+    defaults = _package_defaults(whisper.transcribe, (
+        "temperature", "compression_ratio_threshold", "logprob_threshold", "no_speech_threshold",
+        "hallucination_silence_threshold", "carry_initial_prompt", "initial_prompt", "clip_timestamps"))
+    settings = {"path": "reference", "vad": "none", **options, **defaults,
+                "fp16": device == "cuda", "word_timestamps": True, "task": "transcribe",
+                "alignment_heads": "large-v2 (set explicitly)", "device": device,
+                "fallback_segments": sum(1 for t in temps if t > 0),
+                "compression_ratio_max": round(max(ratios), 3) if ratios else None,
+                "avg_logprob_min": round(min(logprobs), 3) if logprobs else None}
+    stats = {"words_synthesised": 0, "transcribe_ms": transcribe_ms, "align_ms": 0}
+    return segments, words, settings, stats
+
+
 def run_transcribe(job_input):
     started = time.monotonic()
     tmp = None
@@ -654,6 +753,8 @@ def run_transcribe(job_input):
 
         if engine == "whisperx":
             segments, words, settings, stats = transcribe_whisperx(audio, language, options)
+        elif engine == "openai-whisper":
+            segments, words, settings, stats = transcribe_openai_whisper(audio, language, options)
         else:
             segments, words, settings, stats = transcribe_faster_whisper(audio, language, options)
 
@@ -675,7 +776,8 @@ def run_transcribe(job_input):
             "segments": segments,
             "words": words,
             "settings": settings,
-            "versions": _versions(),
+            "versions": (_versions(("openai-whisper", "torch", "numba")) if engine == "openai-whisper"
+                         else _versions()),
             "image_tag": IMAGE_TAG,
             "exec_ms": exec_ms,
             "download_ms": download_ms,

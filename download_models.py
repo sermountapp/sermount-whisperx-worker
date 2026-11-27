@@ -14,6 +14,11 @@ start never touches the network.
   second plain directory. The handler loads it only for a job whose `model`
   option is "large-v2". Its directory has no preprocessor_config.json, so
   faster-whisper keeps its default 80 mel bins, which is large-v2's.
+- Reference decoder (v0.2.3): OpenAI's original large-v2.pt for the
+  openai-whisper engine, fetched by URL from OpenAI's CDN (the URL in
+  openai-whisper 20250625's _MODELS table, whose path segment IS the sha256), size
+  and sha256 checked, written to MODEL_DIR/openai-whisper/large-v2.pt. Not on the
+  Hub, so HF_HUB_OFFLINE never covered it; nothing fetches it at runtime.
   The VAD models need no step: whisperx ships its pyannote segmentation model in
   whisperx/assets/pytorch_model.bin, faster-whisper ships Silero in
   faster_whisper/assets/silero_vad_v6.onnx.
@@ -21,6 +26,7 @@ start never touches the network.
 
 import hashlib
 import os
+import urllib.request
 
 # The runpod/base image sets HF_HUB_ENABLE_HF_TRANSFER=1 but the lock does not
 # carry hf_transfer, so huggingface_hub refuses every download (found on the first
@@ -47,6 +53,12 @@ WHISPER_V2_REVISION = "f0fe81560cb8b68660e564f55dd99207059c092e"  # pragma: allo
 WHISPER_V2_MODEL_BIN_SHA256 = "bf2a9746382e1aa7ffff6b3a0d137ed9edbd9670c3b87e5d35f5e85e70d0333a"  # pragma: allowlist secret (public file hash)
 WHISPER_DIR_V2 = os.environ.get("WHISPER_DIR_V2", os.path.join(MODEL_DIR, "faster-whisper-large-v2"))
 
+OPENAI_WHISPER_SHA256 = "81f7c96c852ee8fc832187b0132e569d6c3065a3252ed18e56effd0b6a73e524"  # pragma: allowlist secret (public file hash)
+OPENAI_WHISPER_URL = ("https://openaipublic.azureedge.net/main/whisper/models/"
+                      f"{OPENAI_WHISPER_SHA256}/large-v2.pt")
+OPENAI_WHISPER_SIZE = 3086999982
+OPENAI_WHISPER_PATH = os.environ.get("OPENAI_WHISPER_PATH", os.path.join(MODEL_DIR, "openai-whisper", "large-v2.pt"))
+
 
 def _sha256(path):
     h = hashlib.sha256()
@@ -68,5 +80,16 @@ assert got == WHISPER_MODEL_BIN_SHA256, f"large-v3 model.bin sha256 {got} != pin
 download_model(WHISPER_V2_REPO, output_dir=WHISPER_DIR_V2, revision=WHISPER_V2_REVISION)
 got = _sha256(os.path.join(WHISPER_DIR_V2, "model.bin"))
 assert got == WHISPER_V2_MODEL_BIN_SHA256, f"large-v2 model.bin sha256 {got} != pinned"
+
+os.makedirs(os.path.dirname(OPENAI_WHISPER_PATH), exist_ok=True)
+partial = OPENAI_WHISPER_PATH + ".partial"
+with urllib.request.urlopen(OPENAI_WHISPER_URL, timeout=60) as resp, open(partial, "wb") as fh:
+    for block in iter(lambda: resp.read(8 * 1024 * 1024), b""):
+        fh.write(block)
+size = os.path.getsize(partial)
+assert size == OPENAI_WHISPER_SIZE, f"large-v2.pt size {size} != pinned {OPENAI_WHISPER_SIZE}"
+got = _sha256(partial)
+assert got == OPENAI_WHISPER_SHA256, f"large-v2.pt sha256 {got} != pinned"
+os.replace(partial, OPENAI_WHISPER_PATH)
 
 print("baked:", sorted(os.listdir(MODEL_DIR)))

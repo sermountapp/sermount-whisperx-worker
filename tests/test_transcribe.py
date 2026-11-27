@@ -353,7 +353,7 @@ def test_one_whisperx_subclass_model_serves_both_engines(monkeypatch):
 def test_default_job_loads_large_v3_only_and_says_so(env, engine):
     out = handler.handler(_job(engine))
     assert env.whisper_models == ["large-v3"]
-    assert out["model"] == "large-v3" and out["engine_id"] == f"{engine}/large-v3@v0.2.2"
+    assert out["model"] == "large-v3" and out["engine_id"] == f"{engine}/large-v3@{handler.IMAGE_TAG}"
     assert out["settings"]["model"] == "large-v3"
 
 
@@ -362,7 +362,7 @@ def test_a_large_v2_job_loads_v2_and_every_field_says_so(env, engine):
     out = handler.handler(_job(engine, options={"model": "large-v2"}))
     assert out["transcribed"] is True
     assert env.whisper_models == ["large-v2"]
-    assert out["model"] == "large-v2" and out["engine_id"] == f"{engine}/large-v2@v0.2.2"
+    assert out["model"] == "large-v2" and out["engine_id"] == f"{engine}/large-v2@{handler.IMAGE_TAG}"
     assert out["settings"]["model"] == "large-v2"
 
 
@@ -403,3 +403,161 @@ def test_align_mode_ignores_the_model_option_and_never_loads_whisper(monkeypatch
     monkeypatch.setattr(handler, "_get_whisper", boom)
     assert handler.validate_input  # align mode's validator is unchanged and has no model option
     assert "model" not in handler.validate_input.__code__.co_varnames
+
+
+# ── v0.2.3: the openai-whisper (reference decoder) engine ──────────────────
+
+OW_ALIGNMENT_TABLE = {"large-v2": b"ABzY8zd-fake-large-v2-heads"}
+
+
+class FakeOpenAIWhisperModel:
+    def __init__(self, path, device):
+        self.path, self.device = path, device
+        self.heads, self.calls = [], []
+        self.mode = "ok"
+
+    def set_alignment_heads(self, dump):
+        self.heads.append(dump)
+
+    def transcribe(self, audio, **kw):
+        self.calls.append(kw)
+        if self.mode == "raise":
+            raise RuntimeError("CUDA out of memory")
+        return {"text": " And so, my fellow Americans.", "language": kw.get("language"), "segments": [
+            {"id": 0, "start": 0.0, "end": 2.2, "text": " And so, my fellow", "temperature": 0.0,
+             "avg_logprob": -0.21, "compression_ratio": 1.1, "no_speech_prob": 0.01,
+             "words": [{"word": " And", "start": 0.0, "end": 0.3, "probability": 0.91},
+                       {"word": " so,", "start": 0.3, "end": 0.6, "probability": 0.8812},
+                       {"word": " my", "start": 0.7, "end": 0.9, "probability": 0.97},
+                       {"word": " fellow", "start": 0.9, "end": 1.4, "probability": 0.95}]},
+            {"id": 1, "start": 2.2, "end": 2.3, "text": "  ", "temperature": 0.4, "avg_logprob": -1.2,
+             "compression_ratio": 2.6, "no_speech_prob": 0.7, "words": []},
+            {"id": 2, "start": 3.0, "end": 4.0, "text": " Americans.", "temperature": 0.2,
+             "avg_logprob": -0.4, "compression_ratio": 0.9, "no_speech_prob": 0.02,
+             "words": [{"word": " Americans.", "start": 3.0, "end": 3.9, "probability": 0.99}]}]}
+
+
+def _fake_whisper_module(made):
+    """Exactly what handler imports from openai-whisper: load_model, _ALIGNMENT_HEADS and
+    transcribe (whose SIGNATURE defaults the handler echoes; these are 20250625's)."""
+    mod = types.ModuleType("whisper")
+
+    def load_model(name, device=None, download_root=None, in_memory=False):
+        model = FakeOpenAIWhisperModel(name, device)
+        made.append(model)
+        return model
+
+    def transcribe(model, audio, *, verbose=None, temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
+                   compression_ratio_threshold=2.4, logprob_threshold=-1.0, no_speech_threshold=0.6,
+                   condition_on_previous_text=True, initial_prompt=None, carry_initial_prompt=False,
+                   word_timestamps=False, prepend_punctuations="", append_punctuations="",
+                   clip_timestamps="0", hallucination_silence_threshold=None, **decode_options):
+        raise AssertionError("the handler calls model.transcribe, not this")
+
+    mod.load_model, mod.transcribe, mod._ALIGNMENT_HEADS = load_model, transcribe, OW_ALIGNMENT_TABLE
+    return mod
+
+
+@pytest.fixture
+def ow(env, monkeypatch):
+    made = []
+    monkeypatch.setitem(sys.modules, "whisper", _fake_whisper_module(made))
+    torch = types.ModuleType("torch")
+    torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setattr(handler, "_OPENAI_WHISPER", None)
+    env.ow_made = made
+    return env
+
+
+def test_openai_whisper_defaults_are_the_package_api_defaults(ow):
+    out = handler.handler(_job("openai-whisper"))
+    assert out["transcribed"] is True and out["engine"] == "openai-whisper"
+    assert out["engine_id"] == f"openai-whisper/large-v2@{handler.IMAGE_TAG}" and out["model"] == "large-v2"
+    model = ow.ow_made[0]
+    # Greedy (no beam_size / best_of passed), word timestamps on, silent, the job's language.
+    assert model.calls == [{"language": "en", "task": "transcribe", "word_timestamps": True,
+                            "condition_on_previous_text": True, "verbose": None}]
+    st = out["settings"]
+    assert st["path"] == "reference" and st["vad"] == "none"
+    assert st["beam_size"] is None and st["best_of"] is None and st["condition_on_previous_text"] is True
+    assert st["temperature"] == [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
+    assert st["compression_ratio_threshold"] == 2.4 and st["logprob_threshold"] == -1.0
+    assert st["no_speech_threshold"] == 0.6 and st["hallucination_silence_threshold"] is None
+    assert st["fp16"] is False and st["device"] == "cpu" and st["word_timestamps"] is True
+    assert st["alignment_heads"] == "large-v2 (set explicitly)"
+    # Pipeline-difference evidence: segments 1 and 2 fell back (temperature > 0).
+    assert st["fallback_segments"] == 2 and st["compression_ratio_max"] == 2.6 and st["avg_logprob_min"] == -1.2
+    assert out["versions"].keys() == {"openai-whisper", "torch", "numba"}
+
+
+def test_openai_whisper_cli_profile_and_nocond_are_passed_through(ow):
+    handler.handler(_job("openai-whisper", options={"beam_size": 5, "best_of": 5}))
+    handler.handler(_job("openai-whisper", options={"condition_on_previous_text": False}))
+    a, b = ow.ow_made[0].calls
+    assert a["beam_size"] == 5 and a["best_of"] == 5 and a["condition_on_previous_text"] is True
+    assert "beam_size" not in b and "best_of" not in b and b["condition_on_previous_text"] is False
+
+
+def test_openai_whisper_loads_once_by_path_with_large_v2_alignment_heads(ow):
+    handler.handler(_job("openai-whisper"))
+    handler.handler(_job("openai-whisper", options={"beam_size": 2}))
+    assert len(ow.ow_made) == 1
+    model = ow.ow_made[0]
+    assert model.path == handler.OPENAI_WHISPER_PATH and model.path.endswith("openai-whisper/large-v2.pt")
+    assert model.heads == [OW_ALIGNMENT_TABLE["large-v2"]]  # exactly the package's large-v2 table, once
+    assert ow.whisper_models == []  # the faster-whisper models are never touched
+
+
+def test_openai_whisper_output_has_exactly_the_other_engines_keys(ow):
+    ref = handler.handler(_job("faster-whisper"))
+    out = handler.handler(_job("openai-whisper"))
+    assert set(out) == set(ref) == {
+        "transcribed", "reason", "engine", "engine_id", "model", "language", "segments", "words", "settings",
+        "versions", "image_tag", "exec_ms", "download_ms", "segment_count", "word_count", "scored_count",
+        "audio_secs", "words_synthesised", "transcribe_ms", "align_ms"}
+    assert [s["text"] for s in out["segments"]] == ["And so, my fellow", "Americans."]  # blank dropped
+    assert out["words"][1] == {"w": "so,", "start": 0.3, "end": 0.6, "score": 0.881}
+    assert out["word_count"] == 5 == out["scored_count"] and out["words_synthesised"] == 0 and out["align_ms"] == 0
+
+
+@pytest.mark.parametrize("options", [
+    {"model": "large-v3"}, {"model": "large"}, {"beam_size": 0}, {"beam_size": 6}, {"beam_size": True},
+    {"beam_size": 2.5}, {"beam_size": "5"}, {"best_of": 6}, {"best_of": False},
+    {"condition_on_previous_text": "false"}, {"condition_on_previous_text": 0}, {"temperature": 0},
+    {"vad_onset": 0.3}, {"chunk_size": 10}, {"compression_ratio_threshold": 2.0},
+])
+def test_openai_whisper_refuses_anything_outside_its_four_options(ow, options):
+    out = handler.handler(_job("openai-whisper", options=options))
+    assert out["transcribed"] is False and out["reason"] == "options"
+    assert ow.ow_made == [] and ow.made == []
+
+
+def test_openai_whisper_accepts_explicit_nulls_and_bounds(ow):
+    for options in ({"beam_size": None, "best_of": None}, {"beam_size": 1}, {"best_of": 5}, {"model": "large-v2"}):
+        assert handler.handler(_job("openai-whisper", options=options))["transcribed"] is True
+
+
+def test_openai_whisper_crash_is_a_failure_and_the_temp_dir_goes(ow):
+    handler.handler(_job("openai-whisper"))
+    ow.ow_made[0].mode = "raise"
+    out = handler.handler(_job("openai-whisper"))
+    assert out["transcribed"] is False and out["reason"] == "error" and out["engine"] == "openai-whisper"
+    assert len(ow.made) == 2 and not any(os.path.exists(d) for d in ow.made)
+
+
+def test_openai_whisper_logs_carry_no_text_or_url(ow, caplog):
+    handler.log.propagate = True
+    try:
+        with caplog.at_level("INFO", logger="aligner"):
+            handler.handler(_job("openai-whisper"))
+    finally:
+        handler.log.propagate = False
+    assert "Americans" not in caplog.text and "fellow" not in caplog.text and "example.test" not in caplog.text
+    assert "transcribed engine=openai-whisper language=en" in caplog.text
+
+
+def test_the_other_engines_still_reject_openai_whisper_options(env):
+    for engine in ("whisperx", "faster-whisper"):
+        out = handler.handler(_job(engine, options={"beam_size": 5}))
+        assert out["reason"] == "options"
