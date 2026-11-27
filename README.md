@@ -435,13 +435,23 @@ New Endpoint → Serverless → GitHub repo `sermountapp/sermount-whisperx-worke
 
 | Setting | Value |
 |---|---|
-| GPU | 24 GB tier (Canary 1B + its CTC model + Parakeet 0.6B, fp32: about 9 GB of weights) |
+| GPU | 24 GB **Ada or Ampere only** (RTX 4090, L4, A5000/A10). **No Blackwell** (RTX PRO 6000, 5090: sm_120) |
 | Min workers (active) | 0 |
 | Max workers | 2 |
 | Execution timeout | sized to a full sermon (start at 1800 s; read the first job's time) |
 | FlashBoot | on |
 | Network volume | none |
 | Environment variables | none needed |
+
+**Why no Blackwell.** The lock's torch is `2.12.0+cu126`, built for sm_50..sm_90 only. On
+2026-11-27 RunPod gave the first workers an RTX PRO 6000 Blackwell MIG 1g.24gb (sm_120): torch
+could not initialise CUDA ("no kernel image is available for execution on the device"), the
+RunPod SDK's fitness check failed, and the workers restarted in a loop while `/health` still
+showed them ready and idle, so the job sat in the queue. The fix was the GPU pool above, not
+the image. Weights are about 9 GB in fp32 (Canary 1B + its CTC model + Parakeet 0.6B), so
+24 GB holds both. **Follow-up if NeMo wins:** a cu128+ lock (torch 2.11.0+cu128 or
+2.12.1+cu129) so the image runs on any GPU RunPod hands out. The whisperx images are already
+safe there: their torch 2.8.0 is a cu128 build.
 
 **Build size and the 30-minute cap.** Expected about 20 GB reported (base + a 7.6 GB venv +
 8.9 GB of unpacked weights), against the whisperx trial image's 13.3 GB in 12 minutes. If the
