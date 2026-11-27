@@ -391,7 +391,10 @@ the full download; both models CC-BY-4.0):
 
 The bake unpacks each archive into `/models/<engine>/` and deletes it; the handler restores
 with `SaveRestoreConnector.model_extracted_dir`, so a cold start never re-extracts 6.4 GB
-into the container disk. Each model loads on its first job and stays loaded for the worker.
+into the container disk. Each model loads on its first job and stays loaded for the worker:
+there is no preload, so **the first job on a cold worker pays the restore** (FlashBoot
+snapshots a worker with no model loaded). For engine speed the bench reads `transcribe_ms`,
+never `exec_ms`, which includes download, decode and that first restore.
 Every checkpoint is a plain tensor dict and loads with torch 2.12's default
 `weights_only=True`; nothing overrides it (no `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD`).
 
@@ -457,10 +460,12 @@ docker build --platform linux/amd64 -f Dockerfile.nemo -t sermount-nemo-trial:lo
 
 Both ran on 2026-11-27 on a Mac (amd64 emulation, CPU, so times show it runs, not how fast):
 
-- **Shape tests:** 38 in `tests/test_nemo_handler.py` (96 with the existing two files). Eight
-  mutations (NeMo logger left at INFO, Canary target language "en", empty word list accepted,
-  attention re-applied every job, `detected_language` dropped, restore re-extracting the
-  archive, temp dir kept, an extra output key) each fail a test.
+- **Shape tests:** 42 in `tests/test_nemo_handler.py` (100 with the existing two files).
+  Eleven mutations (NeMo logger left at INFO, Canary target language "en", empty word list
+  accepted, attention re-applied every job, `detected_language` dropped, restore
+  re-extracting the archive, temp dir kept, an extra output key; then, from the planner's
+  review, a bool accepted as a numeric option, words with no segment list accepted, the tar
+  "data" filter dropped) each fail a test.
 - **Image build:** 19.4 min end to end. pip install 374 s, model bake 233 s (both sha256s
   matched, both archives unpacked: `/models/parakeet-tdt-0.6b-v3` 2.4 GB,
   `/models/canary-1b-v2` 6.0 GB), export 451 s. New layers: venv 7.98 GB + weights 8.87 GB =

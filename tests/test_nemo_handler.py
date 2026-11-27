@@ -71,6 +71,10 @@ class FakeModel:
             raise RuntimeError("CUDA out of memory")
         if self.fake.mode == "no_words":
             return [FakeHyp(hyp["text"], {"word": [], "segment": hyp["timestamp"]["segment"]})]
+        if self.fake.mode == "no_segments":
+            return [FakeHyp(hyp["text"], {"word": hyp["timestamp"]["word"], "segment": []})]
+        if self.fake.mode == "no_segment_key":
+            return [FakeHyp(hyp["text"], {"word": hyp["timestamp"]["word"]})]
         if self.fake.mode == "no_timestamp":
             return [FakeHyp(hyp["text"], [])]
         if self.fake.mode == "empty":
@@ -205,6 +209,8 @@ def test_fixture_is_real_nemo_output():
     ({"mode": "transcribe", "audio_url": "https://x.test/a.mp3", "language": "en",
       "engine": "canary-1b-v2", "options": {"beam_size": 2.5}}, "options"),
     ({"mode": "transcribe", "audio_url": "https://x.test/a.mp3", "language": "en",
+      "engine": "canary-1b-v2", "options": {"beam_size": True}}, "options"),  # bool is not an int here
+    ({"mode": "transcribe", "audio_url": "https://x.test/a.mp3", "language": "en",
       "engine": "canary-1b-v2", "options": {"attention": "local"}}, "options"),  # parakeet's option
     ({"mode": "transcribe", "audio_url": "https://x.test/a.mp3", "language": "en",
       "engine": "parakeet-tdt-0.6b-v3", "options": {"attention": "sliding"}}, "options"),
@@ -316,7 +322,7 @@ def test_canary_beam_size_changes_decoding_only_when_it_differs(env):
     assert out["settings"]["beam_size"] == 4
 
 
-@pytest.mark.parametrize("mode", ["no_words", "no_timestamp", "empty"])
+@pytest.mark.parametrize("mode", ["no_words", "no_segments", "no_segment_key", "no_timestamp", "empty"])
 def test_no_word_timings_is_a_failure_not_an_empty_transcript(env, mode):
     env.fake.mode = mode
     out = handler_nemo.handler(_job("canary-1b-v2"))
@@ -449,3 +455,28 @@ def test_pins_match_the_verified_hub_files():
     assert p["revision"].startswith("541d1f99c6") and p["sha256"].startswith("3cbdc858") and p["size"] == 2509332480
     assert c["revision"].startswith("d455706339") and c["sha256"].startswith("ae5ef1bf") and c["size"] == 6358958080
     assert "timestamps_asr_model_weights.ckpt" in c["members"]
+
+
+def test_bake_refuses_an_archive_member_outside_its_directory(tmp_path):
+    """The tarfile "data" filter: a member path escaping the model dir is refused, not
+    written (Python 3.12's default would extract it with only a DeprecationWarning)."""
+    import io
+    src = tmp_path / "evil.nemo"
+    with tarfile.open(src, "w") as tar:
+        for name in ("./model_config.yaml", "./model_weights.ckpt", "../escaped.txt"):
+            info = tarfile.TarInfo(name)
+            info.size = 1
+            tar.addfile(info, io.BytesIO(b"x"))
+    pin = {"repo": "r/m", "file": "m.nemo", "revision": "abc", "size": src.stat().st_size,
+           "sha256": download_models_nemo._sha256(src), "members": ("model_config.yaml", "model_weights.ckpt")}
+
+    def download(repo_id, filename, revision, local_dir):
+        dest = os.path.join(local_dir, filename)
+        shutil.copyfile(src, dest)
+        return dest
+
+    models = tmp_path / "models"
+    models.mkdir()
+    with pytest.raises(tarfile.FilterError):
+        download_models_nemo.bake("eng", pin, model_dir=str(models), download=download)
+    assert not (models / "escaped.txt").exists() and not (tmp_path / "escaped.txt").exists()
