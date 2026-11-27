@@ -11,6 +11,10 @@ RunPod Serverless worker with two modes on one image:
   speech to text with word timings, through one of two engines on the same faster-whisper
   large-v3 weights. Nothing in the Sermount app calls it yet. See "Transcribe mode" below.
 
+A second, separate image for the bake-off lives beside it: `Dockerfile.nemo` +
+`handler_nemo.py`, transcribe mode only, NVIDIA Parakeet-TDT-0.6B-v3 and Canary-1B-v2. It
+shares no file with the live image. See "NeMo trial image" below.
+
 RunPod builds this repo from GitHub. Nothing is built or pushed from a laptop unless the
 fallback below is needed.
 
@@ -322,6 +326,172 @@ runs or compute types, so it is not evidence either way.
 2.26-3.52 s (1.26 s, swallowing the pause before it), where the wav2vec2 aligner gave
 3.548-3.788 s (0.24 s); and "And" at 0.0 where the aligner gave 0.421. So whichever engine
 wins on text, Edit Mode's word timings keep coming from the aligner (align mode).
+
+## NeMo trial image
+
+Bake-off lane 2026-11-27 (`docs/bake-off-nemo-lane-brief.md` in sermount-web). A second image
+in this repo, built from **`Dockerfile.nemo`**, for its own RunPod endpoint
+(`sermount-nemo-trial`). Nothing in `Dockerfile`, `handler.py`, `requirements.txt` or
+`download_models.py` changes, so the live aligner and the whisperx trial image are untouched.
+
+| File | What it is |
+|---|---|
+| `Dockerfile.nemo` | Same base as `Dockerfile` (by digest), own venv on the base's Python **3.12.14** |
+| `requirements-nemo.txt` | Full lock, installed `--no-deps` then `pip check` |
+| `handler_nemo.py` | Transcribe mode only; holds the model pins (`MODELS`) |
+| `download_models_nemo.py` | Build-time bake: download, check size + sha256, unpack, drop the archive |
+| `tests/test_nemo_handler.py` | Shape tests; the fake model returns the real fixture below |
+| `tests/fixtures/parakeet_jfk_hypothesis.json` | NeMo 3.0.0's own Parakeet output for `samples/jfk.wav` |
+
+### Why a second image
+
+NeMo 3.0.0's tested stack is torch 2.12; the live image's lock is torch 2.8.0 on Python 3.11
+(whisperx 3.8.6). One lock cannot hold both, and a trial must not put the live alignment
+image at risk. (NeMo 3.0.0's PyPI metadata itself only asks for Python 3.10+ and torch 2.6+.)
+
+### Contract
+
+Same input and output as transcribe mode above, so `scripts/trial_transcription.py` reads
+both images the same way:
+
+```json
+{"mode": "transcribe", "audio_url": "https://<short-lived signed URL>",
+ "language": "en", "engine": "parakeet-tdt-0.6b-v3", "options": {"attention": "local"}}
+```
+
+- An input without `"mode": "transcribe"` is refused with `reason: "mode"`: this image never
+  aligns.
+- `engine` is `parakeet-tdt-0.6b-v3` or `canary-1b-v2`; `language` is `en` or `es`, required
+  and pinned.
+- Output keys are exactly v0.2.1's transcribe keys (`words_synthesised` 0, `align_ms` 0,
+  `scored_count` 0) plus **`detected_language`, always `null`**: on NeMo 3.0.0 neither model's
+  output carries a language, so `settings.language_source` is `"job"`. Every word has
+  `"score": null` (NeMo timestamps carry no per-word probability).
+- `engine_id` = `<engine>@<hub revision[:10]>@nemo-v0.1.0`; `image_tag` = `nemo-v0.1.0`.
+- `reason` on failure, one word: `input`, `mode`, `language`, `engine`, `options`,
+  `download`, `audio` (ffmpeg could not decode it, or zero length), **`timestamps`** (the
+  model returned no word or segment timings: a failure, never an empty transcript marked
+  transcribed), `error`.
+
+| Engine | Option | Default | Bounds |
+|---|---|---|---|
+| parakeet | `attention` | `"local"` | `"local"` / `"full"` |
+| parakeet | `att_context` | 256 | int 64..1024 (the `[n, n]` local context; ignored when `full`) |
+| canary | `beam_size` | 1 | int 1..5 |
+
+### The two engines
+
+Pins (checked 2026-11-27 against the Hub's `x-repo-commit` / `x-linked-etag`, then sha256 of
+the full download; both models CC-BY-4.0):
+
+| Engine | Hub revision | `.nemo` | sha256 |
+|---|---|---|---|
+| `nvidia/parakeet-tdt-0.6b-v3` | `541d1f99c6b0c3cd0b11a95167540bb8edefd82b` | 2,509,332,480 B | `3cbdc858…d10d` |
+| `nvidia/canary-1b-v2` | `d455706339a6b32e1aa40f82c713a482a0c938e2` | 6,358,958,080 B | `ae5ef1bf…1094` |
+
+The bake unpacks each archive into `/models/<engine>/` and deletes it; the handler restores
+with `SaveRestoreConnector.model_extracted_dir`, so a cold start never re-extracts 6.4 GB
+into the container disk. Each model loads on its first job and stays loaded for the worker.
+Every checkpoint is a plain tensor dict and loads with torch 2.12's default
+`weights_only=True`; nothing overrides it (no `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD`).
+
+**Parakeet-TDT-0.6B-v3** (FastConformer encoder, TDT decoder, greedy). Word times come from
+the TDT decoder. Local attention (`rel_pos_local_attn`, `[att_context, att_context]`) is the
+default because full attention is bounded by audio length (the model card: about 24 min on an
+80 GB A100) and sermons run 30-60 min. The handler changes the attention model only when a
+job asks for a different one than the worker already has, so a run of default jobs applies it
+once per process; `settings.attention_changed_this_job` says which job did. Punctuation stays
+attached to its word (`"so,"`).
+
+**Canary-1B-v2** (FastConformer encoder, Transformer decoder). Always called with
+`source_lang` = `target_lang` = the job language: transcription, never translation. Its
+`.nemo` carries a second, CTC model (`timestamps_asr_model_*`, 2.5 GB); with
+`timestamps=True` NeMo force-aligns the decoder's text with it to get word and segment
+times, and, for a single file, cuts long audio into 30-40 s chunks with 1 s overlap and
+merges them (`settings.timestamp_model_present`, `long_form_chunking`, `word_timing`).
+Without that model NeMo would fall back to decoder timestamp tokens and no chunking; the
+settings say so if it ever happens.
+
+`settings` also carries `peak_gpu_mem_mb` (`torch.cuda.max_memory_allocated` for the job),
+`device`, and `restored_from`.
+
+### Privacy (NeMo image)
+
+The same rules as the rest of this README: audio in a temp dir deleted in a `finally`; logs
+carry counts and timings only. NeMo resets its own logger to INFO when imported, so the
+handler pins `nemo_logger`, `nemo` and Lightning's loggers to WARNING after the import and
+again after each restore; urllib3 is at WARNING. ffmpeg's stderr is discarded. The image is
+offline at runtime (`HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, set after the bake), and
+`WANDB_MODE=disabled`: the NeMo `[asr]` extra pulls wandb, tensorboard, opentelemetry and
+nv-one-logger as hard dependencies, which stay in the lock for `pip check` and never run.
+
+### Endpoint settings (RunPod console)
+
+New Endpoint → Serverless → GitHub repo `sermountapp/sermount-whisperx-worker`, branch
+**`feat/transcribe-mode`**, **Dockerfile path `Dockerfile.nemo`**, name `sermount-nemo-trial`.
+
+| Setting | Value |
+|---|---|
+| GPU | 24 GB tier (Canary 1B + its CTC model + Parakeet 0.6B, fp32: about 9 GB of weights) |
+| Min workers (active) | 0 |
+| Max workers | 2 |
+| Execution timeout | sized to a full sermon (start at 1800 s; read the first job's time) |
+| FlashBoot | on |
+| Network volume | none |
+| Environment variables | none needed |
+
+**Build size and the 30-minute cap.** Expected about 20 GB reported (base + a 7.6 GB venv +
+8.9 GB of unpacked weights), against the whisperx trial image's 13.3 GB in 12 minutes. If the
+first RunPod build runs past **25 minutes** or fails on the cap, the next step is a two-stage
+build, before any retry (planner decision 2026-11-27). Record the real build time and image
+size here:
+
+- RunPod build: _not run yet_.
+
+### Local checks (NeMo image)
+
+```bash
+python -m pytest -q tests/test_nemo_handler.py   # NeMo, torch and the network faked; ffmpeg real if installed
+docker build --platform linux/amd64 -f Dockerfile.nemo -t sermount-nemo-trial:local .
+```
+
+Both ran on 2026-11-27 on a Mac (amd64 emulation, CPU, so times show it runs, not how fast):
+
+- **Shape tests:** 38 in `tests/test_nemo_handler.py` (96 with the existing two files). Eight
+  mutations (NeMo logger left at INFO, Canary target language "en", empty word list accepted,
+  attention re-applied every job, `detected_language` dropped, restore re-extracting the
+  archive, temp dir kept, an extra output key) each fail a test.
+- **Image build:** 19.4 min end to end. pip install 374 s, model bake 233 s (both sha256s
+  matched, both archives unpacked: `/models/parakeet-tdt-0.6b-v3` 2.4 GB,
+  `/models/canary-1b-v2` 6.0 GB), export 451 s. New layers: venv 7.98 GB + weights 8.87 GB =
+  16.9 GB uncompressed on top of the base. `pip check` clean.
+- **Real jobs in the built image, `--network none`**, `samples/jfk.wav` served on loopback,
+  `handler_nemo.handler` called directly:
+
+  | Job | Result |
+  |---|---|
+  | parakeet, default (local 256) | 22 words, 1 segment, text exact; 50.8 s, of which ~45 s the first restore on CPU |
+  | parakeet, default again | 22 words, 2.9 s, `attention_changed_this_job: false` |
+  | parakeet, `attention: full` | 22 words, 3.5 s, `rel_pos` `[-1, -1]` |
+  | an align-shaped input | `transcribed: false`, `reason: "mode"` |
+  | a non-audio file | `reason: "audio"` |
+
+  No temp dir left behind. Every log line captured from the run (handler, NeMo, Lightning,
+  ffmpeg) was searched for the transcript's words, the URL's token, path and host: none
+  found. NeMo still prints model-config dumps at WARNING on restore; they hold no text.
+- **Canary was not run locally:** Canary plus its CTC timestamp model is killed by OOM in
+  Docker's 7.75 GB here. Its first real job is on the RunPod endpoint; read
+  `settings.timestamp_model_present` and `long_form_chunking` in that output.
+
+### Changing the lock
+
+Re-resolve the whole lock, never one line: in a `python:3.12-slim` linux/amd64 container,
+`pip install --dry-run --ignore-installed --report report.json --extra-index-url
+https://download.pytorch.org/whl/cu126 "nemo-toolkit[asr,cu12]==3.0.0" "runpod==1.12.0"
+requests`, write every `install` entry as `name==version`, and replace the `torch` line with
+the cu126 wheel URL and its sha256 (the only package not on PyPI). The `cu12` extra is NeMo's
+own pin; without it the resolver takes torch 2.15.0 with CUDA 13 wheels, which the base's
+CUDA 12.8 cannot run.
 
 ## Fallback: RunPod's builder rejects the image
 
