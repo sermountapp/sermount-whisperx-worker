@@ -449,7 +449,10 @@ first RunPod build runs past **25 minutes** or fails on the cap, the next step i
 build, before any retry (planner decision 2026-11-27). Record the real build time and image
 size here:
 
-- RunPod build: _not run yet_.
+- RunPod build of `ab2d355` (2026-11-27, endpoint `sermount-nemo-trial`, Dockerfile path
+  `Dockerfile.nemo`): **green**, about 11 min build + 2.5 min push, **17.61 GB** image (38
+  layers). pip 143 s with `pip check` clean; bake 24 s, both sha256s matched and Canary's
+  `timestamps_asr_model_*` members present. Under the 25-minute line: single stage stands.
 
 ### Local checks (NeMo image)
 
