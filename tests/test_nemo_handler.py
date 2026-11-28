@@ -257,7 +257,7 @@ def test_fixture_is_real_nemo_output():
 def test_invalid_input_is_refused_before_any_work(env, job_input, reason):
     out = handler_nemo.handler({"input": job_input})
     assert out["transcribed"] is False and out["reason"] == reason
-    assert set(out) == FAILURE_KEYS and out["image_tag"] == "nemo-v0.1.1"
+    assert set(out) == FAILURE_KEYS and out["image_tag"] == "nemo-v0.1.2"
     assert env.downloads == [] and env.fake.restores == []
 
 
@@ -289,7 +289,7 @@ def test_parakeet_result_has_exactly_the_v021_keys_and_real_words(env):
     assert set(out) == V021_KEYS | {"detected_language"}
     assert out["detected_language"] is None and out["settings"]["language_source"] == "job"
     assert out["engine"] == out["model"] == "parakeet-tdt-0.6b-v3"
-    assert out["engine_id"] == "parakeet-tdt-0.6b-v3@541d1f99c6@nemo-v0.1.1"
+    assert out["engine_id"] == "parakeet-tdt-0.6b-v3@541d1f99c6@nemo-v0.1.2"
     words = FIXTURE["full"]["timestamp"]["word"]
     assert out["word_count"] == len(out["words"]) == len(words) == 22
     assert out["segment_count"] == len(out["segments"]) == 1
@@ -347,7 +347,7 @@ def test_canary_transcribes_never_translates(env, language):
     st = out["settings"]
     assert st["source_lang"] == st["target_lang"] == language and st["language_source"] == "job"
     assert st["timestamp_model_present"] is True and st["long_form_chunking"] is True
-    assert out["engine_id"] == "canary-1b-v2@d455706339@nemo-v0.1.1"
+    assert out["engine_id"] == "canary-1b-v2@d455706339@nemo-v0.1.2"
 
 
 def test_canary_records_a_missing_timestamp_model(env):
@@ -366,12 +366,13 @@ def test_canary_beam_size_changes_decoding_only_when_it_differs(env):
     assert out["settings"]["beam_size"] == 4
 
 
-# Every settings key a parakeet result carries (nemo-v0.1.1), so a rename or a leak is seen.
+# Every settings key a parakeet result carries (nemo-v0.1.2), so a rename or a leak is seen.
 PARAKEET_SETTINGS_KEYS = {
     "attention", "att_context", "chunk_secs", "boost_alpha", "self_attention_model", "att_context_size",
     "attention_changed_this_job", "chunks", "chunk_cuts", "empty_chunks", "boost_count", "boost_applied",
     "boost_applied_this_job", "boost_context_score", "boost_depth_scaling", "decoding_strategy", "loop_labels",
-    "decoding", "timestamps", "batch_size", "language_source", "device", "restored_from", "peak_gpu_mem_mb"}
+    "decoding", "timestamps", "batch_size", "language_source", "device", "restored_from", "peak_gpu_mem_mb",
+    "chunk_cut_mode", "piece_peak_gpu_mb", "piece_allocated_gpu_mb"}
 BOOK = ["Genesis", "Exodus", "Song of Songs"]
 
 
@@ -385,6 +386,7 @@ def test_parakeet_settings_keys_are_enumerated_and_the_boost_list_never_echoed(e
     assert st["boost_context_score"] == 1.0 and st["boost_depth_scaling"] == 2.0
     assert st["decoding_strategy"] == "greedy_batch" and st["loop_labels"] is True
     assert st["chunks"] == 1 and st["chunk_cuts"] == [] and st["chunk_secs"] is None
+    assert st["chunk_cut_mode"] is None and st["piece_peak_gpu_mb"] == [None] == st["piece_allocated_gpu_mb"]
 
 
 def test_default_parakeet_job_keeps_the_plain_decoder(env):
@@ -436,36 +438,42 @@ def test_boost_is_applied_once_per_distinct_pair_and_cleared_by_an_empty_list(en
     assert [o["settings"]["boost_applied"] for o in outs] == [True, True, True, True, False, False, False]
 
 
-def test_chunking_offsets_words_and_segments_in_order_with_full_attention(env, tmp_path):
+def test_chunking_offsets_words_and_segments_by_each_pieces_real_start_with_local_attention(env, tmp_path):
     env.fake.mode = "per_chunk"
     entry = handler_nemo._get_engine("parakeet-tdt-0.6b-v3")
     entry["state"]["attention"], entry["state"]["att_context"] = "local", 256  # after a default job
     wav = str(tmp_path / "audio16k.wav")
-    shutil.copyfile(SAMPLE, wav)  # the real 11.0 s jfk WAV: chunks of 5 s -> cuts at 5 and 10
+    shutil.copyfile(SAMPLE, wav)  # the real 11.0 s jfk WAV, pieces of at most 5 s cut at pauses
     opts = dict(handler_nemo.PARAKEET_DEFAULTS, chunk_secs=5)
     segments, words, st, _ = handler_nemo.transcribe_parakeet(wav, "en", opts)
     real = FIXTURE["full"]["timestamp"]["word"]
-    assert st["chunks"] == 3 and st["chunk_cuts"] == [5.0, 10.0] and st["empty_chunks"] == 0
-    assert len(words) == 3 * len(real) and len(segments) == 3
-    for n, offset in enumerate((0.0, 5.0, 10.0)):
+    cuts = st["chunk_cuts"]
+    assert st["chunks"] == len(cuts) + 1 >= 3 and st["empty_chunks"] == 0 and st["chunk_cut_mode"] == "quiet"
+    assert cuts != [5.0, 10.0]  # quiet cuts, not multiples of chunk_secs
+    assert len(words) == st["chunks"] * len(real) and len(segments) == st["chunks"]
+    for n, offset in enumerate([0.0] + cuts):
         part = words[n * 22:(n + 1) * 22]
         assert [w["w"] for w in part] == [f"{w['word']}#{n}" for w in real]  # order kept
         assert [w["start"] for w in part] == [round(w["start"] + offset, 3) for w in real]
         assert [w["end"] for w in part] == [round(w["end"] + offset, 3) for w in real]
         assert segments[n]["start"] == round(0.24 + offset, 3) and segments[n]["end"] == round(10.56 + offset, 3)
     model = env.fake.models["parakeet-tdt-0.6b-v3"]
-    assert model.attention_calls == [("rel_pos", [-1, -1])]  # full, whatever `attention` said
-    assert st["attention_changed_this_job"] is True
-    assert st["attention"] == "full" and st["self_attention_model"] == "rel_pos" and st["att_context"] is None
+    assert model.attention_calls == []  # pieces keep the worker's local 256: nothing to change
+    assert st["attention_changed_this_job"] is False
+    assert st["attention"] == "local" and st["self_attention_model"] == "rel_pos_local_attn"
+    assert st["att_context"] == 256 and st["att_context_size"] == [256, 256]
+    assert len(st["piece_peak_gpu_mb"]) == len(st["piece_allocated_gpu_mb"]) == st["chunks"]
     paths = [c["audio"][0] for c in model.transcribe_calls]
-    assert [os.path.basename(p) for p in paths] == ["chunk000.wav", "chunk001.wav", "chunk002.wav"]
+    assert [os.path.basename(p) for p in paths] == [f"chunk{i:03d}.wav" for i in range(st["chunks"])]
     import wave
+    with wave.open(SAMPLE, "rb") as w:
+        rate, total = w.getframerate(), w.getnframes()
     lengths = []
     for p in paths:
         with wave.open(p, "rb") as w:
             lengths.append(w.getnframes())
-    with wave.open(SAMPLE, "rb") as w:
-        assert sum(lengths) == w.getnframes() and lengths[:2] == [5 * w.getframerate()] * 2
+    assert sum(lengths) == total and max(lengths) <= 5 * rate
+    assert [round(sum(lengths[:i]) / rate, 3) for i in range(1, len(lengths))] == cuts
 
 
 def test_a_silent_chunk_is_counted_not_fatal_but_all_silent_is_a_failure(env, tmp_path):
@@ -474,8 +482,8 @@ def test_a_silent_chunk_is_counted_not_fatal_but_all_silent_is_a_failure(env, tm
     wav = str(tmp_path / "audio16k.wav")
     shutil.copyfile(SAMPLE, wav)
     _, words, st, _ = handler_nemo.transcribe_parakeet(wav, "en", dict(handler_nemo.PARAKEET_DEFAULTS, chunk_secs=5))
-    assert st["empty_chunks"] == 1 and st["chunks"] == 3
-    assert {w["w"].split("#")[1] for w in words} == {"0", "2"}
+    assert st["empty_chunks"] == 1 and st["chunks"] >= 3
+    assert {w["w"].split("#")[1] for w in words} == {str(n) for n in range(st["chunks"])} - {"1"}
     env.fake.mode = "no_words"
     with pytest.raises(handler_nemo.TranscribeError) as err:
         handler_nemo.transcribe_parakeet(wav, "en", dict(handler_nemo.PARAKEET_DEFAULTS, chunk_secs=5))
@@ -486,7 +494,7 @@ def test_audio_shorter_than_one_chunk_is_one_piece(env):
     out = handler_nemo.handler(_job(options={"chunk_secs": 120}))
     st = out["settings"]
     assert out["transcribed"] is True and st["chunks"] == 1 and st["chunk_cuts"] == []
-    assert st["chunk_secs"] == 120 and st["attention"] == "full"
+    assert st["chunk_secs"] == 120 and st["attention"] == "local" and st["att_context"] == 256
     assert [w["start"] for w in out["words"]] == [round(w["start"], 3) for w in FIXTURE["full"]["timestamp"]["word"]]
 
 
@@ -656,3 +664,110 @@ def test_bake_refuses_an_archive_member_outside_its_directory(tmp_path):
     with pytest.raises(tarfile.FilterError):
         download_models_nemo.bake("eng", pin, model_dir=str(models), download=download)
     assert not (models / "escaped.txt").exists() and not (tmp_path / "escaped.txt").exists()
+
+
+# ── nemo-v0.1.2: quiet cuts, pieces keep the job's attention ─────────────────────
+
+def _write_wav(path, secs, gaps=(), seed=7, amp=8000):
+    """16 kHz mono 16-bit noise with exact digital silence inside each (start, end) gap."""
+    import array
+    import random
+    import wave
+    rng = random.Random(seed)
+    rate = 16000
+    n = int(round(secs * rate))
+    samples = array.array("h", (rng.randint(-amp, amp) for _ in range(n)))
+    for a, b in gaps:
+        for i in range(int(a * rate), int(b * rate)):
+            samples[i] = 0
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(samples.tobytes())
+    return str(path)
+
+
+def _frames(path):
+    import wave
+    with wave.open(path, "rb") as w:
+        return w.readframes(w.getnframes())
+
+
+def test_a_silent_gap_inside_the_search_window_is_where_the_cut_lands(monkeypatch, tmp_path):
+    monkeypatch.setattr(handler_nemo, "QUIET_SEARCH_SECS", 4.0)
+    wav = _write_wav(tmp_path / "a.wav", 25.0, gaps=[(7.0, 7.5), (15.0, 15.6)])
+    out = tmp_path / "pieces"
+    out.mkdir()
+    pieces = handler_nemo._cut_wav(wav, 10, str(out))
+    cuts = [start for _, start in pieces[1:]]
+    assert len(cuts) == 2
+    assert 7.0 + 0.15 <= cuts[0] <= 7.5 - 0.15  # the middle of a 0.3 s stretch inside the 7.0-7.5 gap
+    assert 15.0 + 0.15 <= cuts[1] <= 15.6 - 0.15  # the second boundary is counted from the first cut
+
+
+def test_the_real_search_window_finds_a_pause_up_to_20_s_before_the_boundary(tmp_path):
+    assert (handler_nemo.QUIET_SEARCH_SECS, handler_nemo.QUIET_SPAN_SECS) == (20.0, 0.3)
+    wav = _write_wav(tmp_path / "a.wav", 130.0, gaps=[(101.0, 101.4)])
+    out = tmp_path / "pieces"
+    out.mkdir()
+    pieces = handler_nemo._cut_wav(wav, 120, str(out))
+    assert len(pieces) == 2 and 101.15 <= pieces[1][1] <= 101.25
+
+
+def test_pieces_joined_in_order_are_the_input_frame_for_frame(monkeypatch, tmp_path):
+    monkeypatch.setattr(handler_nemo, "QUIET_SEARCH_SECS", 4.0)
+    wav = _write_wav(tmp_path / "a.wav", 25.3, gaps=[(8.2, 8.4)])  # not a multiple of the piece
+    out = tmp_path / "pieces"
+    out.mkdir()
+    pieces = handler_nemo._cut_wav(wav, 10, str(out))
+    assert len(pieces) == 3
+    assert b"".join(_frames(p) for p, _ in pieces) == _frames(wav)
+    rate = 16000
+    lengths = [len(_frames(p)) // 2 for p, _ in pieces]
+    assert max(lengths) <= 10 * rate
+    assert [start for _, start in pieces] == [sum(lengths[:i]) / rate for i in range(len(lengths))]
+
+
+@pytest.mark.parametrize("secs", [10.0, 6.5])
+def test_audio_no_longer_than_chunk_secs_is_one_piece_with_no_cut(tmp_path, secs):
+    wav = _write_wav(tmp_path / "a.wav", secs)
+    out = tmp_path / "pieces"
+    out.mkdir()
+    pieces = handler_nemo._cut_wav(wav, 10, str(out))
+    assert [start for _, start in pieces] == [0.0] and _frames(pieces[0][0]) == _frames(wav)
+
+
+@pytest.mark.parametrize("extra, want_call, want", [
+    ({}, ("rel_pos_local_attn", [256, 256]), ("local", 256, "rel_pos_local_attn")),
+    ({"attention": "full"}, ("rel_pos", [-1, -1]), ("full", None, "rel_pos")),
+    ({"att_context": 128}, ("rel_pos_local_attn", [128, 128]), ("local", 128, "rel_pos_local_attn")),
+])
+def test_chunked_jobs_run_every_piece_with_the_jobs_attention_changed_at_most_once(env, tmp_path, extra,
+                                                                                    want_call, want):
+    env.fake.mode = "per_chunk"
+    handler_nemo._get_engine("parakeet-tdt-0.6b-v3")  # restored: full, as the checkpoint ships
+    wav = str(tmp_path / "audio16k.wav")
+    shutil.copyfile(SAMPLE, wav)
+    opts = dict(handler_nemo.PARAKEET_DEFAULTS, chunk_secs=5, **extra)
+    _, _, st, _ = handler_nemo.transcribe_parakeet(wav, "en", opts)
+    model = env.fake.models["parakeet-tdt-0.6b-v3"]
+    expected_calls = [] if want[0] == "full" else [want_call]  # the restored model is already full
+    assert model.attention_calls == expected_calls and len(model.transcribe_calls) == st["chunks"] >= 3
+    assert (st["attention"], st["att_context"], st["self_attention_model"]) == want
+    # A second chunked job with the same attention changes nothing.
+    _, _, st2, _ = handler_nemo.transcribe_parakeet(wav, "en", opts)
+    assert model.attention_calls == expected_calls and st2["attention_changed_this_job"] is False
+
+
+def test_a_non_mono_or_non_16_bit_wav_is_refused(tmp_path):
+    import wave
+    path = str(tmp_path / "stereo.wav")
+    with wave.open(path, "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\0" * 16000 * 4 * 3)
+    with pytest.raises(handler_nemo.TranscribeError) as err:
+        handler_nemo._cut_wav(path, 1, str(tmp_path))
+    assert err.value.reason == "audio"

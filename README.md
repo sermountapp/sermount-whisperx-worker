@@ -473,8 +473,9 @@ both images the same way:
   `scored_count` 0) plus **`detected_language`, always `null`**: on NeMo 3.0.0 neither model's
   output carries a language, so `settings.language_source` is `"job"`. Every word has
   `"score": null` (NeMo timestamps carry no per-word probability).
-- `engine_id` = `<engine>@<hub revision[:10]>@nemo-v0.1.1`; `image_tag` = `nemo-v0.1.1`
-  (v0.1.1 adds Parakeet's `chunk_secs`, `boost` and `boost_alpha`; nothing else changed).
+- `engine_id` = `<engine>@<hub revision[:10]>@nemo-v0.1.2`; `image_tag` = `nemo-v0.1.2`
+  (v0.1.1 added Parakeet's `chunk_secs`, `boost` and `boost_alpha`; v0.1.2 changes only how
+  `chunk_secs` cuts and which attention its pieces run, below).
 - `reason` on failure, one word: `input`, `mode`, `language`, `engine`, `options`,
   `download`, `audio` (ffmpeg could not decode it, or zero length), **`timestamps`** (the
   model returned no word or segment timings: a failure, never an empty transcript marked
@@ -484,10 +485,44 @@ both images the same way:
 |---|---|---|---|
 | parakeet | `attention` | `"local"` | `"local"` / `"full"` |
 | parakeet | `att_context` | 256 | int 64..1024 (the `[n, n]` local context; ignored when `full`) |
-| parakeet | `chunk_secs` | `null` | `null` or int 120..900 (v0.1.1) |
+| parakeet | `chunk_secs` | `null` | `null` or int 120..900 (v0.1.1; quiet cuts, job's attention since v0.1.2) |
 | parakeet | `boost` | `[]` | list of 0..500 printable strings, 1..64 chars each, no newline (v0.1.1) |
 | parakeet | `boost_alpha` | 0.0 | 0.0..5.0; 0.0 = no boosting (v0.1.1) |
 | canary | `beam_size` | 1 | int 1..5 (Canary refuses the three v0.1.1 options: `reason: "options"`) |
+
+#### v0.1.2: pieces keep the job's attention, cuts land in pauses (Parakeet only)
+
+Bake-off lane `docs/bake-off-parakeet-long-audio-brief.md` in sermount-web, Part 1. Why: one
+77-minute pass at local 256 ran out of memory on a 24 GB card (sermon 38, 2026-11-28).
+
+- `chunk_secs` no longer forces full attention: every piece runs the job's `attention` /
+  `att_context` (default local 256), and the model's attention changes at most once per job.
+- Each cut is the middle of the quietest 0.3 s stretch (lowest energy on the 16 kHz samples,
+  10 ms hops) inside the last 20 s before the `chunk_secs` boundary, counted from the previous
+  cut; pieces are at most `chunk_secs` long, no overlap, no dropped samples
+  (`settings.chunk_cut_mode: "quiet"`).
+- `settings.piece_peak_gpu_mb` (the job's peak after each piece) and `piece_allocated_gpu_mb`
+  (memory still held after each piece) show whether memory grows piece over piece.
+
+**Rows scored before v0.1.2 with `chunk_secs`** (the bake-off's `parakeet-chunk480` and
+`parakeet-boost1-chunk480`) used fixed cuts at exact multiples AND full attention; they are
+not comparable with v0.1.2 pieces at local attention.
+
+Local check of v0.1.2 (2026-11-28, Mac, amd64 emulation, CPU, `--network none`, the built
+image's own `/app/handler_nemo.py`, `samples/jfk.wav`):
+
+- Build 29.0 min end to end (the pip layer was not cached: pip 331 s with `pip check` clean,
+  bake 508 s with both sha256s matched, export 551 s, unpack 341 s).
+- No `chunk_secs`: 22 words, text exact. `chunk_secs: 120` through `handler()`: one piece,
+  no cut, text exact, `image_tag: nemo-v0.1.2`.
+- Forced pieces below the 120 s bound (`transcribe_parakeet` called directly), local 256:
+  5 s gives cuts `[0.15, 3.05, 4.86, 5.01, 8.03]` (2 silent pieces), 8 s gives `[0.15, 3.05]`.
+  Every cut falls between words, and all 22 words come back in order with the right times.
+  Each piece still ends with a full stop and starts with a capital ("Americans. Ask"), so the
+  raw text differs from one pass at the cuts, as it did in v0.1.1. Pieces this short exist
+  only below the bound: from 120 s up, a piece is at least `chunk_secs` - 20 s long.
+- The GPU fields are `null` on CPU. Whether memory is flat across pieces is measured on the
+  first real multi-piece job (`piece_peak_gpu_mb`, `piece_allocated_gpu_mb`).
 
 #### v0.1.1: chunked full attention and phrase boosting (Parakeet only)
 
@@ -526,7 +561,8 @@ Parakeet `settings` (v0.1.1) also carry: `chunk_secs`, `chunks`, `chunk_cuts`, `
 `boost_count`, `boost_alpha`, `boost_applied` (boosting active for this job),
 `boost_applied_this_job` (the decoder was rebuilt for it), `boost_context_score`,
 `boost_depth_scaling`, `decoding_strategy` (as configured) and `loop_labels` (true when the
-TDT label-looping decoder is in use, the only path that takes boosting).
+TDT label-looping decoder is in use, the only path that takes boosting). v0.1.2 adds `chunk_cut_mode`, `piece_peak_gpu_mb` and
+`piece_allocated_gpu_mb`.
 
 ### The two engines
 
@@ -612,6 +648,8 @@ size here:
   `Dockerfile.nemo`): **green**, about 11 min build + 2.5 min push, **17.61 GB** image (38
   layers). pip 143 s with `pip check` clean; bake 24 s, both sha256s matched and Canary's
   `timestamps_asr_model_*` members present. Under the 25-minute line: single stage stands.
+- RunPod build of `8bd5f73` (nemo-v0.1.1, 2026-11-27): **green**, about 8 min build (dependency
+  layers cached) + about 11 min push, **17.61 GB** image.
 
 ### Local checks (NeMo image)
 
