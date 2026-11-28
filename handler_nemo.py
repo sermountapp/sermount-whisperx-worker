@@ -27,6 +27,7 @@ text or the URL. NeMo's and Lightning's loggers are pinned to WARNING after impo
 resets its own to INFO when imported).
 """
 
+import copy
 import logging
 import math
 import os
@@ -38,7 +39,7 @@ import wave
 
 import requests
 
-IMAGE_TAG = "nemo-v0.1.0"  # bump with every change to this image; see README "NeMo trial image"
+IMAGE_TAG = "nemo-v0.1.1"  # bump with every change to this image; see README "NeMo trial image"
 
 MODEL_DIR = os.environ.get("MODEL_DIR", "/models")
 
@@ -72,9 +73,20 @@ SUPPORTED_LANGUAGES = {"en", "es"}
 # subsampling-conv chunking factor is already NeMo's default, 1 = auto). Full attention
 # tops out around 24 min on an 80 GB A100, so `full` exists only to score a short file
 # both ways.
-PARAKEET_DEFAULTS = {"attention": "local", "att_context": 256}
-PARAKEET_BOUNDS = {"attention": ("choice", ("local", "full")), "att_context": (int, 64, 1024)}
+#
+# nemo-v0.1.1 (docs/bake-off-parakeet-tuning-brief.md, Part 1) adds two probes:
+# - chunk_secs: cut the 16 kHz WAV into consecutive chunks of this length (last one shorter),
+#   transcribe each with FULL attention, offset its words and segments by the chunk start,
+#   concatenate in order. No overlap: the cut points come back in settings.chunk_cuts.
+# - boost / boost_alpha: NeMo's GPU phrase boosting (boosting_tree on the greedy_batch TDT
+#   decoder, label looping). The checkpoint's saved decoding config has no boosting_tree key,
+#   so the whole block is added under open_dict. The list is never logged, only its count.
+PARAKEET_DEFAULTS = {"attention": "local", "att_context": 256, "chunk_secs": None, "boost": [], "boost_alpha": 0.0}
+PARAKEET_BOUNDS = {"attention": ("choice", ("local", "full")), "att_context": (int, 64, 1024),
+                   "chunk_secs": ("int_or_none", 120, 900), "boost": ("phrases", 500, 64),
+                   "boost_alpha": (float, 0.0, 5.0)}
 PARAKEET_FULL = ("rel_pos", [-1, -1])  # the model's own config (model_config.yaml encoder)
+BOOST_TREE = {"context_score": 1.0, "depth_scaling": 2.0}  # NeMo's TDT defaults (BoostingTreeModelConfig)
 # Canary: beam_size is a decoding cost knob only; the model's config ships beam_size 1.
 CANARY_DEFAULTS = {"beam_size": 1}
 CANARY_BOUNDS = {"beam_size": (int, 1, 5)}
@@ -125,6 +137,15 @@ def _transcribe_failure(reason, started, engine=None):
 
 def _bounded(value, kind, lo, hi=None):
     """One option value checked against its kind and bounds, or TranscribeError."""
+    if kind == "phrases":  # lo = most phrases, hi = longest phrase
+        if not isinstance(value, list) or len(value) > lo:
+            raise TranscribeError("options")
+        for phrase in value:
+            if not isinstance(phrase, str) or not (1 <= len(phrase) <= hi) or not phrase.isprintable():
+                raise TranscribeError("options")
+        return list(value)
+    if kind == "int_or_none":
+        return None if value is None else _bounded(value, int, lo, hi)
     if kind == "choice":
         if not isinstance(value, str) or value not in lo:
             raise TranscribeError("options")
@@ -240,6 +261,8 @@ def _get_engine(engine):
         else:
             state["attention"] = "full"  # the restored model's own config
             state["att_context"] = None
+            state["boost"] = ((), 0.0)  # (phrases, alpha) as applied; ((), 0.0) = plain decoder
+            state["base_decoding"] = copy.deepcopy(model.cfg.decoding)  # before any change
         _ENGINES[engine] = {"model": model, "state": state}
     return _ENGINES[engine]
 
@@ -258,6 +281,63 @@ def _apply_parakeet_options(entry, options):
     state["attention"], state["att_context"] = want
     _quiet_nemo()
     return True
+
+
+def _effective_boost(options):
+    """(phrases, alpha) the decoder should carry; no phrases or alpha 0 is the plain decoder."""
+    phrases, alpha = tuple(options["boost"]), float(options["boost_alpha"])
+    return ((), 0.0) if not phrases or alpha == 0.0 else (phrases, alpha)
+
+
+def _apply_parakeet_boost(entry, options):
+    """Rebuild the decoder only when the (phrases, alpha) pair differs from the worker's, from
+    the decoding config saved at restore (so an empty list restores the plain decoder)."""
+    model, state = entry["model"], entry["state"]
+    want = _effective_boost(options)
+    if state["boost"] == want:
+        return False
+    from omegaconf import open_dict
+
+    cfg = copy.deepcopy(state["base_decoding"])
+    if want[0]:
+        with open_dict(cfg):
+            cfg.strategy = "greedy_batch"  # plain "greedy" refuses fusion models for TDT
+            cfg.greedy.boosting_tree = {"key_phrases_list": list(want[0]), **BOOST_TREE}
+            cfg.greedy.boosting_tree_alpha = want[1]
+    model.change_decoding_strategy(cfg, verbose=False)
+    state["boost"] = want
+    _quiet_nemo()
+    return True
+
+
+def _decoder_settings(model):
+    """What the decoder actually is after the options: strategy as configured, and whether the
+    TDT label-looping computer is in use (the only TDT path that takes boosting)."""
+    cfg = model.cfg.decoding
+    inner = getattr(getattr(model, "decoding", None), "decoding", None)
+    return {"decoding_strategy": cfg.strategy,
+            "loop_labels": getattr(inner, "decoding_computer", None) is not None}
+
+
+def _cut_wav(wav_path, chunk_secs, out_dir):
+    """[(path, start_secs)] for consecutive chunk_secs-long pieces of a 16-bit WAV (the last one
+    shorter). No overlap. One piece when the audio is not longer than chunk_secs."""
+    with wave.open(wav_path, "rb") as src:
+        params, rate, total = src.getparams(), src.getframerate(), src.getnframes()
+        step = int(chunk_secs * rate)
+        pieces = []
+        for i, first in enumerate(range(0, total, step)):
+            path = os.path.join(out_dir, f"chunk{i:03d}.wav")
+            with wave.open(path, "wb") as dst:
+                dst.setparams(params)
+                dst.writeframes(src.readframes(min(step, total - first)))
+            pieces.append((path, first / float(rate)))
+    return pieces
+
+
+def _shift(segments, words, offset):
+    return ([{**s, "start": round(s["start"] + offset, 3), "end": round(s["end"] + offset, 3)} for s in segments],
+            [{**w, "start": round(w["start"] + offset, 3), "end": round(w["end"] + offset, 3)} for w in words])
 
 
 def _apply_canary_options(entry, options):
@@ -323,17 +403,45 @@ def hypothesis_output(hyp):
 
 def transcribe_parakeet(wav_path, language, options):
     entry = _get_engine(PARAKEET)
+    model = entry["model"]
+    chunk_secs = options["chunk_secs"]
+    if chunk_secs is not None:  # chunks always run with full attention
+        options = {**options, "attention": "full"}
     changed = _apply_parakeet_options(entry, options)
+    boosted_now = _apply_parakeet_boost(entry, options)
+    if chunk_secs is None:
+        pieces = [(wav_path, 0.0)]
+    else:
+        pieces = _cut_wav(wav_path, chunk_secs, os.path.dirname(wav_path))
+    segments, words, empty = [], [], 0
     t0 = time.monotonic()
-    hyp = _first_hypothesis(entry["model"].transcribe([wav_path], batch_size=1, timestamps=True, verbose=False))
+    for path, offset in pieces:
+        hyp = _first_hypothesis(model.transcribe([path], batch_size=1, timestamps=True, verbose=False))
+        try:
+            segs, wds = hypothesis_output(hyp)
+        except TranscribeError:
+            empty += 1  # a silent chunk; the job fails below only if no piece has words
+            continue
+        segs, wds = _shift(segs, wds, offset)
+        segments += segs
+        words += wds
     transcribe_ms = int((time.monotonic() - t0) * 1000)
-    segments, words = hypothesis_output(hyp)
+    if not words:
+        raise TranscribeError("timestamps")
     local = options["attention"] == "local"
+    boost = _effective_boost(options)
     settings = {
-        **options, "att_context": options["att_context"] if local else None,
+        **{k: v for k, v in options.items() if k != "boost"},  # the list itself is never echoed
+        "att_context": options["att_context"] if local else None,
         "self_attention_model": "rel_pos_local_attn" if local else PARAKEET_FULL[0],
         "att_context_size": [options["att_context"]] * 2 if local else PARAKEET_FULL[1],
         "attention_changed_this_job": changed,
+        "chunks": len(pieces), "chunk_cuts": [round(o, 3) for _, o in pieces[1:]], "empty_chunks": empty,
+        "boost_count": len(options["boost"]), "boost_alpha": options["boost_alpha"],
+        "boost_applied": bool(boost[0]), "boost_applied_this_job": boosted_now,
+        "boost_context_score": BOOST_TREE["context_score"] if boost[0] else None,
+        "boost_depth_scaling": BOOST_TREE["depth_scaling"] if boost[0] else None,
+        **_decoder_settings(model),
         "decoding": "TDT greedy (model config)", "timestamps": True, "batch_size": 1,
     }
     return segments, words, settings, transcribe_ms

@@ -473,7 +473,8 @@ both images the same way:
   `scored_count` 0) plus **`detected_language`, always `null`**: on NeMo 3.0.0 neither model's
   output carries a language, so `settings.language_source` is `"job"`. Every word has
   `"score": null` (NeMo timestamps carry no per-word probability).
-- `engine_id` = `<engine>@<hub revision[:10]>@nemo-v0.1.0`; `image_tag` = `nemo-v0.1.0`.
+- `engine_id` = `<engine>@<hub revision[:10]>@nemo-v0.1.1`; `image_tag` = `nemo-v0.1.1`
+  (v0.1.1 adds Parakeet's `chunk_secs`, `boost` and `boost_alpha`; nothing else changed).
 - `reason` on failure, one word: `input`, `mode`, `language`, `engine`, `options`,
   `download`, `audio` (ffmpeg could not decode it, or zero length), **`timestamps`** (the
   model returned no word or segment timings: a failure, never an empty transcript marked
@@ -483,7 +484,49 @@ both images the same way:
 |---|---|---|---|
 | parakeet | `attention` | `"local"` | `"local"` / `"full"` |
 | parakeet | `att_context` | 256 | int 64..1024 (the `[n, n]` local context; ignored when `full`) |
-| canary | `beam_size` | 1 | int 1..5 |
+| parakeet | `chunk_secs` | `null` | `null` or int 120..900 (v0.1.1) |
+| parakeet | `boost` | `[]` | list of 0..500 printable strings, 1..64 chars each, no newline (v0.1.1) |
+| parakeet | `boost_alpha` | 0.0 | 0.0..5.0; 0.0 = no boosting (v0.1.1) |
+| canary | `beam_size` | 1 | int 1..5 (Canary refuses the three v0.1.1 options: `reason: "options"`) |
+
+#### v0.1.1: chunked full attention and phrase boosting (Parakeet only)
+
+Bake-off lane `docs/bake-off-parakeet-tuning-brief.md` in sermount-web, Part 1.
+
+**`chunk_secs`.** `null` is v0.1.0's one pass. An integer cuts the decoded 16 kHz WAV into
+consecutive pieces of that length (the last one shorter; one piece when the audio is not
+longer), transcribes each with **full attention** whatever `attention`/`att_context` say,
+shifts every word and segment by its piece's start, and joins them in order. There is **no
+overlap**: a word spoken across a cut can be split or lost, so the cut times come back in
+`settings.chunk_cuts` and a miss at a cut can be told from any other. A piece with no words
+(silence) is counted in `settings.empty_chunks`; the job fails with `timestamps` only if no
+piece has words. Full attention grows with the square of the piece length: the model card's
+24 min on 80 GB puts a 480 s piece near 9 GB at most, inside a 24 GB card;
+`settings.peak_gpu_mem_mb` measures it on the first real job. On `samples/jfk.wav` with 5 s
+pieces (CPU, 2026-11-27): 3 pieces, cuts `[5.0, 10.0]`, all 22 words in order with the right
+times, but each piece ends with a full stop and starts with a capital ("ask not. What",
+"your Country."), so the raw text differs from one pass at the cuts.
+
+**`boost` / `boost_alpha`.** NeMo 3.0.0's GPU phrase boosting (a boosting tree fused into the
+greedy decoder; no retraining). It works only on the batched TDT decoder with label looping,
+which is what Parakeet v3 ships (`strategy: greedy_batch`); plain `greedy` refuses it. The
+restored checkpoint's decoding config has **no `boosting_tree` key**, so the handler adds the
+whole block, `{key_phrases_list, context_score: 1.0, depth_scaling: 2.0}` (NeMo's TDT
+defaults), plus `boosting_tree_alpha`, to a copy of the config saved at restore, then calls
+`change_decoding_strategy`. It rebuilds only when the (list, alpha) pair differs from the
+worker's; an empty list or alpha 0 goes back to the saved plain config. Matching is
+case-sensitive in 3.0.0, so send the spelling you want written. **The list travels in the
+job input and is never logged or echoed back**: `settings` carries only `boost_count`.
+Calibration on jfk (CPU, 2026-11-27): `["Americans"]` at 1.0 leaves the text and every
+timestamp unchanged; a wrong spelling, `["Amerigans"]`, changes nothing at 1.0-4.0 and
+replaces the correct word at **5.0 in one run of two** (the same job twice gave different
+answers there). Treat 5.0 as unsafe; the bake-off scores 1.0 and 2.0.
+
+Parakeet `settings` (v0.1.1) also carry: `chunk_secs`, `chunks`, `chunk_cuts`, `empty_chunks`,
+`boost_count`, `boost_alpha`, `boost_applied` (boosting active for this job),
+`boost_applied_this_job` (the decoder was rebuilt for it), `boost_context_score`,
+`boost_depth_scaling`, `decoding_strategy` (as configured) and `loop_labels` (true when the
+TDT label-looping decoder is in use, the only path that takes boosting).
 
 ### The two engines
 
