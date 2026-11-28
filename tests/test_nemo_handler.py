@@ -771,3 +771,13 @@ def test_a_non_mono_or_non_16_bit_wav_is_refused(tmp_path):
     with pytest.raises(handler_nemo.TranscribeError) as err:
         handler_nemo._cut_wav(path, 1, str(tmp_path))
     assert err.value.reason == "audio"
+
+
+def test_two_equally_quiet_stretches_cut_in_the_later_one(monkeypatch, tmp_path):
+    # Ties go to the latest stretch, so the piece is as long as the rule allows.
+    monkeypatch.setattr(handler_nemo, "QUIET_SEARCH_SECS", 6.0)
+    wav = _write_wav(tmp_path / "a.wav", 14.0, gaps=[(5.0, 5.5), (8.0, 8.5)])
+    out = tmp_path / "pieces"
+    out.mkdir()
+    pieces = handler_nemo._cut_wav(wav, 10, str(out))
+    assert len(pieces) == 2 and 8.15 <= pieces[1][1] <= 8.35
