@@ -270,7 +270,7 @@ Pass two of the two-pass transcription design. Files: `Dockerfile.decoder`, `han
 A TRIAL image for the probe of a faster pass two (sermount-web `docs/bake-off-cohere-probe-brief.md`).
 Not production. Files: `Dockerfile.cohere`, `handler_cohere.py`, `download_models_cohere.py`,
 `requirements-cohere.txt`, `tests/test_cohere_handler.py`, `THIRD_PARTY_MODELS.md`,
-`licenses/cohere-transcribe/`. RunPod Dockerfile path `Dockerfile.cohere`. Image tag `cohere-trial-v0.1.0`.
+`licenses/cohere-transcribe/` (the model card and the Apache 2.0 text). RunPod Dockerfile path `Dockerfile.cohere`. Image tag `cohere-trial-v0.1.0`.
 
 - **Contract:** `{"audio_url": "https://...", "language": "en"}` and nothing else. **Any `options` key is
   refused** (`reason: "options"`) before any download, weight fetch or model load, so a refused job is

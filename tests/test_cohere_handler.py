@@ -331,3 +331,22 @@ def test_the_handlers_split_equals_the_processors_own_chunking(tmp_path):
         want = [(e - s + fe.n_fft // 2 * 2 - fe.n_fft) // fe.hop_length for s, e in bounds]
         assert frames == want, secs
         assert all(e - s <= 35 * 16000 for s, e in bounds)
+
+
+def test_a_generate_result_with_the_wrong_number_of_rows_is_reason_split(env):
+    class OneRowShort(FakeModel):
+        def generate(self, **kw):
+            return super().generate(**kw)[:-1]
+
+    h._LOADED.update({**env.loaded, "model": OneRowShort(JFK["sequence"])})
+    out = h.handler({"input": JOB})
+    assert (out["transcribed"], out["reason"]) == (False, "split") and out["chunks"] == []
+
+
+def test_the_licence_folder_holds_the_apache_text_and_says_where_it_came_from():
+    folder = os.path.join(ROOT, "licenses", "cohere-transcribe")
+    text = open(os.path.join(folder, "LICENSE-Apache-2.0.txt")).read()
+    assert text.lstrip().startswith("Apache License\n") and "Version 2.0, January 2004" in text
+    assert "END OF TERMS AND CONDITIONS" in text and "Hugging Face" not in text
+    src = open(os.path.join(folder, "SOURCE.md")).read()
+    assert "transformers-5.24.1.dist-info/licenses/LICENSE" in src and "carries NO copy" in src

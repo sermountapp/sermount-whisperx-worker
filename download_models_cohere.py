@@ -17,6 +17,8 @@ REPO_ID = "CohereLabs/cohere-transcribe-03-2026"
 # The head read 2026-11-29 (the model card's citation names d96e814882d88c982f39018cbf1d7d930c7722d0;
 # model.safetensors is byte-identical at both, lfs sha256 below).
 REVISION = "d552dadc2922ba6f6c1f994f8db904d52dcaf942"  # pragma: allowlist secret (git commit id)
+# Recorded, not checked on each fetch: the file comes from a revision-pinned repo and its size is checked;
+# hashing 4.13 GB would add several seconds (unmeasured) to every cold start of this trial image.
 WEIGHTS_SHA256 = "987bd3e141c7bfdb5a78f5db11397ee7737308357e6cc0a3f36a4979b158137a"  # pragma: allowlist secret (public file hash)
 WEIGHTS_SIZE = 4131862976
 FILES = (

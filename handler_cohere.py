@@ -228,6 +228,8 @@ def transcribe(audio, language):
         prompt_len = inputs["decoder_input_ids"].shape[1]
         with torch.inference_mode():
             out = model.generate(**inputs, **_LOADED["gen_kwargs"])
+        if len(out) != len(batch):  # one row per piece, or texts and times would silently misalign
+            raise TranscribeError("split")
         for i, seq in enumerate(out):
             new = seq[prompt_len:].tolist()
             if ended_on_limit(new, eos):
