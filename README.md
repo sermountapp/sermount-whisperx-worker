@@ -264,3 +264,48 @@ Pass two of the two-pass transcription design. Files: `Dockerfile.decoder`, `han
   each; 0 open. Every other package the trial lock carried findings for (filelock, nltk, dnspython,
   opentelemetry-api, transformers, setuptools 84.0.0, av) is not in this lock.
 - **RunPod build:** not yet built (record time and size here after the first build).
+
+## Trial Cohere Transcribe image (branch `trial/cohere-transcribe`)
+
+A TRIAL image for the probe of a faster pass two (sermount-web `docs/bake-off-cohere-probe-brief.md`).
+Not production. Files: `Dockerfile.cohere`, `handler_cohere.py`, `download_models_cohere.py`,
+`requirements-cohere.txt`, `tests/test_cohere_handler.py`, `THIRD_PARTY_MODELS.md`,
+`licenses/cohere-transcribe/`. RunPod Dockerfile path `Dockerfile.cohere`. Image tag `cohere-trial-v0.1.0`.
+
+- **Contract:** `{"audio_url": "https://...", "language": "en"}` and nothing else. **Any `options` key is
+  refused** (`reason: "options"`) before any download, weight fetch or model load, so a refused job is
+  the free tag check; any other key (including `mode` and `engine`) is `reason: "input"`; any language
+  but `en` is `reason: "language"`.
+- **Model:** `CohereLabs/cohere-transcribe-03-2026` at revision `d552dadc2922ba6f6c1f994f8db904d52dcaf942`
+  through transformers 5.24.1's NATIVE `cohere_asr` classes (`trust_remote_code=False`; the repo's own
+  `.py` files are never fetched). Licence Apache 2.0, recorded in `THIRD_PARTY_MODELS.md`.
+- **Gated weights, fetched at runtime (trial only):** RunPod's GitHub build documents no build secret,
+  so the image holds no weights and no token. A worker's first transcribe job downloads the pinned
+  files (4.13 GB) with `HF_TOKEN` from the endpoint's environment (set it as a RunPod secret on the
+  endpoint, read-only token). Never a build argument, never in a file or a log.
+- **Setting (the model as shipped):** the processor's own prompt (punctuation on; it hard-codes no
+  inverse text normalisation, so numbers come out as words; no timestamps; no diarization); the hub's
+  `generation_config.json` (greedy; it sets no length, so `max_new_tokens` = 256, the model card's value;
+  a hub length, if a later pin has one, is used untouched).
+- **Long audio:** the feature extractor's own split (35 s pieces, each cut at the quietest 0.1 s in its
+  last 5 s, no overlap), fed to `generate()` in batches of `BATCH_SIZE` (16) pieces. Each chunk's
+  `start`/`end` (seconds) come from the split's own lengths. A piece whose generation ended without the
+  end token is listed in `truncated_chunks`; the bake-off treats any as a failed run.
+- **Output:** `transcribed`, `reason`, `engine` (`cohere-transcribe`), `engine_id`, `image_tag`,
+  `language`, `detected_language` (null), `text`, `chunks` `[{index, start, end, text}]`, `chunk_count`,
+  `truncated_chunks`, `word_count`, `audio_secs`, `download_ms`, `transcribe_ms`, `exec_ms`,
+  `peak_gpu_mb`, `gpu_name` (from torch), `settings` (incl. `weights_fetch_ms`, `model_load_ms`) and
+  `versions` (incl. `cuda_arch`, torch's compiled list: sm_70 to sm_120, and `cuda_arch_list`).
+- **Local check:** `python -m pytest -q tests/test_cohere_handler.py` (torch, transformers and the
+  network faked; the model outputs used are real, see the file's docstring; the split-boundary test
+  skips without transformers). In the image:
+  `docker run --rm -v "$PWD":/repo:ro sermount-cohere:local bash -c 'pip install -q --target /tmp/pt pytest && cd /repo && PYTHONPATH=/tmp/pt python -m pytest -q tests/test_cohere_handler.py'`.
+- **Local build record** (2026-11-29, Mac, amd64 emulation): `docker build --platform linux/amd64 -f
+  Dockerfile.cohere -t sermount-cohere:local .`: pip 281 s with `pip check` clean, export 444 s; new
+  layers 7.3 GB (venv only). jfk through `handler()` on the built image, CPU float32, `--network none`,
+  weights from a mounted cache: text exact ("And so, my fellow Americans, ask not what your country can
+  do for you, ask what you can do for your country."), 1 chunk, 0 truncated, 76 s transcribe + 97 s
+  model load on emulated CPU; `cuda_arch` sm_70..sm_120; a job with `options` refused with no fetch and
+  no model load; the checkpoint loads with 0 missing, 0 unexpected, 0 mismatched keys; no transcript
+  word in any log line. In-image test file: 30 passed.
+- **RunPod build:** not yet built (record time and size here after the first build).

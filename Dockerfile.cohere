@@ -1,0 +1,25 @@
+# TRIAL Cohere Transcribe worker (sermount-web docs/bake-off-cohere-probe-brief.md, Part 1) for RunPod
+# Serverless, built by RunPod from GitHub with Dockerfile path `Dockerfile.cohere` on branch
+# trial/cohere-transcribe. NOT a production image. Same base as Dockerfile.decoder, by digest.
+FROM --platform=linux/amd64 runpod/base:1.4.0-cuda1281-ubuntu2204@sha256:6a1a66d92c5a9946c2748415c923321ed816c26f5d331a2389f4646145611965
+
+# RUNPOD_LOG_LEVEL: the SDK defaults to DEBUG, which logs every handler output.
+# No weights and no token in this image: the gated weights are fetched by download_models_cohere.py
+# on a worker's first transcribe job, with HF_TOKEN from the endpoint's environment (brief, V3).
+ENV PYTHONUNBUFFERED=1 \
+    RUNPOD_LOG_LEVEL=INFO \
+    MODEL_DIR=/models \
+    HF_HUB_DISABLE_TELEMETRY=1 \
+    HF_HUB_DISABLE_PROGRESS_BARS=1 \
+    PATH=/opt/venv/bin:$PATH
+
+# Own venv on the base's Python 3.11 (ffmpeg comes with the base image). Every wheel hash-checked.
+RUN python3.11 -m venv /opt/venv
+COPY requirements-cohere.txt /app/requirements-cohere.txt
+RUN pip install --no-cache-dir --no-deps --require-hashes -r /app/requirements-cohere.txt && pip check
+
+COPY handler_cohere.py /app/handler_cohere.py
+COPY download_models_cohere.py /app/download_models_cohere.py
+
+WORKDIR /app
+CMD ["python", "-u", "/app/handler_cohere.py"]
