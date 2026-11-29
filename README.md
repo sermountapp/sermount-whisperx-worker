@@ -8,6 +8,12 @@ order, each with new start and end times.
 RunPod builds this repo from GitHub. Nothing is built or pushed from a laptop unless the
 fallback below is needed.
 
+> **Branch `production/transcribe`** also carries the two production transcription images
+> (sermount-web `docs/two-pass-transcription-brief.md`, Part W), as new files only. The live
+> aligner above is built from `main`; its four files (`Dockerfile`, `handler.py`,
+> `requirements.txt`, `download_models.py`) are pinned to main's bytes by
+> `tests/test_production_layout.py`. See "Production Parakeet image" at the end.
+
 ## Contract
 
 Input (`POST /v2/{endpoint_id}/run`, body `{"input": ...}`):
@@ -162,3 +168,48 @@ docker buildx build --platform linux/amd64 -t ghcr.io/sermountapp/sermount-whisp
   `whisperx==3.8.6 torch==2.8.0 torchaudio==2.8.0 runpod==1.12.0 requests`.
 - To change a version, re-resolve the whole lock the same way (in a `python:3.11-slim`
   linux/amd64 container with `pip install --dry-run --report`), never by hand-editing one line.
+
+## Production Parakeet image (branch `production/transcribe`)
+
+Pass one of the two-pass transcription design. Files: `Dockerfile.parakeet`, `handler_parakeet.py`,
+`download_models_parakeet.py`, `requirements-parakeet.txt`. RunPod Dockerfile path
+`Dockerfile.parakeet`. The trial images it came from are frozen on `feat/transcribe-mode`
+(tag `trial-final`).
+
+- **Contract:** `{"mode": "transcribe", "audio_url": "https://...", "language": "en"|"es"}`;
+  `engine` may be sent and must be `parakeet-tdt-0.6b-v3`. **Any `options` key is refused**
+  (`reason: "options"`), any other key too (`reason: "input"`). Nothing is tunable.
+- **Fixed setting** (the bake-off's `parakeet-local-chunk900` row): Parakeet-TDT-0.6B-v3 @ Hub
+  `541d1f99c6`, local attention [256, 256] set once per worker, pieces of at most 900 s cut at the
+  middle of the quietest 0.3 s inside the last 20 s before each boundary (no overlap, no dropped
+  samples), greedy TDT decoding, no phrase boosting. No Canary (6 GB less to pull).
+- **Output:** the trial images' transcribe keys plus `detected_language` (always null).
+  `engine_id` is `nemo/parakeet-tdt-0.6b-v3@<image_tag>`; the app stores it as provenance.
+  `settings` report the pieces (`chunks`, `chunk_cuts`, `empty_chunks`), the per-piece GPU peak
+  and memory held, and the model revision.
+- **GPU build:** torch **2.12.1+cu129** (CUDA 12.9), compiled for **sm_75 to sm_120**: Turing,
+  Ampere, Ada, Hopper and Blackwell; **no V100 or older**. `versions` reports `cuda`, the arch list
+  read from torch (`cuda_arch`) and this range. NeMo's own `cu12` extra pins 2.12.0+cu126
+  (sm_50..sm_90, crash-loops on Blackwell) and PyTorch publishes no 2.12.x cu128 wheel, so the lock
+  is resolved without that extra and pins its other two requirements by hand.
+- **Known limit:** Parakeet can drop speech that follows a pause after earlier speech in the same
+  input (sermon 6 lost its last 12.6 s; that stretch transcribes on its own). Pass two, the
+  reference decoder, restores it; this image does not patch it.
+- **Changing the lock:** re-resolve the whole file, never one line: in `python:3.12-slim`
+  linux/amd64, `pip install --dry-run --ignore-installed --report report.json
+  --extra-index-url https://download.pytorch.org/whl/cu129 "nemo-toolkit[asr]==3.0.0"
+  "torch==2.12.1+cu129" "numba-cuda[cu12]" "cuda-python>=12,<13" "runpod==1.12.0" requests`,
+  write every `install` entry as `name==version`, and pin torch by its download.pytorch.org URL
+  and sha256.
+- **Local check:** `python -m pytest -q tests/test_parakeet_handler.py` (NeMo, torch and the
+  network faked; the fixture is NeMo's real jfk output), then
+  `docker build --platform linux/amd64 -f Dockerfile.parakeet -t sermount-parakeet:local .`
+- **Local build record** (2026-11-29, Mac, amd64 emulation): 23.5 min end to end (pip 461 s with
+  `pip check` clean, Parakeet bake 152 s with size and sha256 matched, export 517 s, unpack 278 s).
+  New layers 11.4 GB (venv 8.93 GB + weights 2.51 GB) against the trial image's 16.9 GB
+  (7.98 + 8.87 with Canary). jfk through `handler()` on the built image, CPU, `--network none`:
+  22 words, text exact, one piece, `engine_id nemo/parakeet-tdt-0.6b-v3@parakeet-v1.0.0`,
+  versions torch 2.12.1+cu129 / CUDA 12.9 / sm_75..sm_120; a job with `options: {}` or
+  `{"chunk_secs": 900}` refused with `options`; no transcript word in any log line.
+- **Not proven without a GPU:** that the kernels run on an sm_120 card, GPU memory and speed. One
+  job on a Blackwell-only pool after the RunPod build answers it.
