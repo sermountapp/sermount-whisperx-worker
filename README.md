@@ -213,6 +213,12 @@ Pass one of the two-pass transcription design. Files: `Dockerfile.parakeet`, `ha
   `{"chunk_secs": 900}` refused with `options`; no transcript word in any log line.
 - **Not proven without a GPU:** that the kernels run on an sm_120 card, GPU memory and speed. One
   job on a Blackwell-only pool after the RunPod build answers it.
+- **Dependency scan** (`.github/workflows/security-scanning.yml`, this branch): `pip-audit` on
+  `requirements-parakeet.txt` (torch read from its URL, which pip-audit would otherwise skip):
+  10 findings, all 10 ignored with a written reason each in the workflow; 0 open. None can be
+  fixed inside NeMo 3.0.0's bounds: hydra-core<=1.3.2 and lightning<=2.4.0 (NeMo), fsspec<2026.0
+  (lightning 2.4.0), setuptools<82 (torch 2.12.1), torch 2.12.x (NeMo's pin).
+- **RunPod build:** not yet built (record time and size here after the first build).
 
 ## Production decoder image (branch `production/transcribe`)
 
@@ -253,3 +259,8 @@ Pass two of the two-pass transcription design. Files: `Dockerfile.decoder`, `han
   from the installed package (beam_size/best_of null, temperature 0.0..1.0, condition true),
   versions torch 2.8.0 / CUDA 12.8 / sm_70..sm_120; a job with `options` refused; no transcript
   word in any log line.
+- **Dependency scan** (this branch's workflow): `pip-audit` on `requirements-decoder.txt`: 9 torch
+  2.8.0 findings (8 advisories, one listed twice under an alias), all ignored with a written reason
+  each; 0 open. Every other package the trial lock carried findings for (filelock, nltk, dnspython,
+  opentelemetry-api, transformers, setuptools 84.0.0, av) is not in this lock.
+- **RunPod build:** not yet built (record time and size here after the first build).
