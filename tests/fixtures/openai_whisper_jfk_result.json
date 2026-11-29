@@ -1,0 +1,149 @@
+{
+ "source": "openai-whisper 20250625, large-v2.pt (sha256 81f7c96c\u2026), samples/jfk.wav, CPU fp32, API defaults, word_timestamps=True, made in the trial image sermount-whisperx-worker:v023-local 2026-11-29",
+ "text": " And so my fellow Americans, ask not what your country can do for you, ask what you can do for your country.",
+ "segments": [
+  {
+   "start": 0.0,
+   "end": 10.34,
+   "text": " And so my fellow Americans, ask not what your country can do for you, ask what you can do for your country.",
+   "temperature": 0.0,
+   "compression_ratio": 1.3544303797468353,
+   "avg_logprob": -0.3371239049094064,
+   "no_speech_prob": 0.045520126819610596,
+   "words": [
+    {
+     "word": " And",
+     "start": 0.0,
+     "end": 0.54,
+     "probability": 0.6316884756088257
+    },
+    {
+     "word": " so",
+     "start": 0.54,
+     "end": 0.88,
+     "probability": 0.9065195918083191
+    },
+    {
+     "word": " my",
+     "start": 0.88,
+     "end": 1.22,
+     "probability": 0.5669203996658325
+    },
+    {
+     "word": " fellow",
+     "start": 1.22,
+     "end": 1.56,
+     "probability": 0.8067037463188171
+    },
+    {
+     "word": " Americans,",
+     "start": 1.56,
+     "end": 2.22,
+     "probability": 0.7108418345451355
+    },
+    {
+     "word": " ask",
+     "start": 3.32,
+     "end": 3.76,
+     "probability": 0.789864182472229
+    },
+    {
+     "word": " not",
+     "start": 3.76,
+     "end": 4.36,
+     "probability": 0.8807688355445862
+    },
+    {
+     "word": " what",
+     "start": 4.36,
+     "end": 5.58,
+     "probability": 0.8593841195106506
+    },
+    {
+     "word": " your",
+     "start": 5.58,
+     "end": 5.84,
+     "probability": 0.8149096965789795
+    },
+    {
+     "word": " country",
+     "start": 5.84,
+     "end": 6.3,
+     "probability": 0.8309423327445984
+    },
+    {
+     "word": " can",
+     "start": 6.3,
+     "end": 6.64,
+     "probability": 0.9014388918876648
+    },
+    {
+     "word": " do",
+     "start": 6.64,
+     "end": 6.86,
+     "probability": 0.9114612340927124
+    },
+    {
+     "word": " for",
+     "start": 6.86,
+     "end": 7.08,
+     "probability": 0.9003355503082275
+    },
+    {
+     "word": " you,",
+     "start": 7.08,
+     "end": 7.5,
+     "probability": 0.8981712460517883
+    },
+    {
+     "word": " ask",
+     "start": 8.18,
+     "end": 8.54,
+     "probability": 0.8011965751647949
+    },
+    {
+     "word": " what",
+     "start": 8.54,
+     "end": 8.8,
+     "probability": 0.8899329900741577
+    },
+    {
+     "word": " you",
+     "start": 8.8,
+     "end": 9.08,
+     "probability": 0.8913724422454834
+    },
+    {
+     "word": " can",
+     "start": 9.08,
+     "end": 9.38,
+     "probability": 0.8975822329521179
+    },
+    {
+     "word": " do",
+     "start": 9.38,
+     "end": 9.58,
+     "probability": 0.9133267998695374
+    },
+    {
+     "word": " for",
+     "start": 9.58,
+     "end": 9.8,
+     "probability": 0.8990999460220337
+    },
+    {
+     "word": " your",
+     "start": 9.8,
+     "end": 10.02,
+     "probability": 0.8114323616027832
+    },
+    {
+     "word": " country.",
+     "start": 10.02,
+     "end": 10.34,
+     "probability": 0.8321390151977539
+    }
+   ]
+  }
+ ]
+}

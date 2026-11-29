@@ -213,3 +213,43 @@ Pass one of the two-pass transcription design. Files: `Dockerfile.parakeet`, `ha
   `{"chunk_secs": 900}` refused with `options`; no transcript word in any log line.
 - **Not proven without a GPU:** that the kernels run on an sm_120 card, GPU memory and speed. One
   job on a Blackwell-only pool after the RunPod build answers it.
+
+## Production decoder image (branch `production/transcribe`)
+
+Pass two of the two-pass transcription design. Files: `Dockerfile.decoder`, `handler_decoder.py`,
+`download_models_decoder.py`, `requirements-decoder.txt`. RunPod Dockerfile path `Dockerfile.decoder`.
+
+- **Contract:** `{"mode": "transcribe", "audio_url": "https://...", "language": "en"|"es"}`;
+  `engine` may be sent and must be `openai-whisper`. **Any `options` key is refused**
+  (`reason: "options"`), any other key too (`reason: "input"`). Nothing is tunable.
+- **Fixed setting** (the bake-off's `openai-whisper-v2` row, trial v0.2.3): OpenAI's own decoder,
+  openai-whisper 20250625, on the original `large-v2.pt` (URL, size and sha256 pinned), alignment
+  heads set explicitly, the package's Python API defaults: greedy at temperature 0 with the 0.2-step
+  fallback, `condition_on_previous_text` true, no VAD, word timestamps on. `settings` report every
+  default as read from the installed package.
+- **Output:** the trial image's transcribe keys plus `detected_language` (always null) and two lists:
+  - `stacked`: `[{start, words, min_score}]`, each run of 2+ consecutive words sharing one start
+    time that holds 2+ consecutive words scored under 0.4 (sermon 44: exactly 5:59.76 and 9:42.64);
+  - `wordless_segments`: `[{start, end}]`, segments whose text has no letter or digit in any script
+    (sermon 38: 20, the run of 18 from 30:43 to 31:17 plus 26:35 and 30:24).
+  `engine_id` is `openai-whisper/large-v2@<image_tag>`.
+- **GPU build:** torch 2.8.0 from PyPI, the CUDA 12.8 build, compiled for **sm_70 to sm_120**
+  (Volta to Blackwell). `versions` reports `cuda`, `cuda_arch` and this range.
+- **Slim lock:** 130 packages against the trial image's 186: no whisperx, faster-whisper,
+  ctranslate2, transformers, nltk, pyannote or av. Every package the decoder runs on (torch, triton,
+  numba, llvmlite, numpy, tiktoken, regex, the nvidia-*-cu12 libraries) is the version the bake-off
+  measured; regex is pinned to it on purpose. Python 3.11, as in the trial.
+- **Changing the lock:** in `python:3.11-slim` linux/amd64, `pip install --dry-run
+  --ignore-installed --report report.json "openai-whisper==20250625" "torch==2.8.0"
+  "regex==2026.9.29" "runpod==1.12.0" requests`, and write every `install` entry as `name==version`.
+- **Local check:** `python -m pytest -q tests/test_decoder_handler.py` (openai-whisper, torch and
+  the network faked; fixtures are real decoder output, see the file's docstring), then
+  `docker build --platform linux/amd64 -f Dockerfile.decoder -t sermount-decoder:local .`
+- **Local build record** (2026-11-29, Mac, amd64 emulation): 22.4 min end to end (pip 479 s with
+  `pip check` clean, large-v2.pt bake 109 s with size and sha256 matched, export 453 s, unpack
+  283 s). New layers 10.45 GB (venv 7.36 GB + large-v2.pt 3.09 GB) against the trial v0.2.3
+  image's 18.4 GB (8.4 + 10.0). jfk through `handler()` on the built image, CPU, `--network none`:
+  22 words, words and segment text exact, `stacked` and `wordless_segments` empty, settings read
+  from the installed package (beam_size/best_of null, temperature 0.0..1.0, condition true),
+  versions torch 2.8.0 / CUDA 12.8 / sm_70..sm_120; a job with `options` refused; no transcript
+  word in any log line.

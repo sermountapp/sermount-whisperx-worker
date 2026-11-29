@@ -1,0 +1,29 @@
+# PRODUCTION reference-decoder worker (pass two of the two-pass transcription design) for RunPod
+# Serverless, built by RunPod from GitHub with Dockerfile path `Dockerfile.decoder` on branch
+# production/transcribe. Transcribe only, one fixed setting (handler_decoder.py): openai-whisper
+# 20250625 on large-v2.pt, greedy API defaults. The live aligner (Dockerfile / handler.py, built
+# from main) is not touched. Same base as Dockerfile, by digest.
+FROM --platform=linux/amd64 runpod/base:1.4.0-cuda1281-ubuntu2204@sha256:6a1a66d92c5a9946c2748415c923321ed816c26f5d331a2389f4646145611965
+
+# RUNPOD_LOG_LEVEL: the SDK defaults to DEBUG, which logs every handler output.
+ENV PYTHONUNBUFFERED=1 \
+    RUNPOD_LOG_LEVEL=INFO \
+    MODEL_DIR=/models \
+    PATH=/opt/venv/bin:$PATH
+
+# Own venv on the base's Python 3.11, the interpreter the measured trial v0.2.3 ran on
+# (ffmpeg comes with the base image).
+RUN python3.11 -m venv /opt/venv
+COPY requirements-decoder.txt /app/requirements-decoder.txt
+RUN pip install --no-cache-dir --no-deps -r /app/requirements-decoder.txt && pip check
+
+# large-v2.pt baked in at build time (pinned URL, size and sha256), never fetched on a cold
+# start. handler_decoder.py holds the pin; the download script imports it.
+COPY handler_decoder.py /app/handler_decoder.py
+COPY download_models_decoder.py /app/download_models_decoder.py
+RUN cd /app && python download_models_decoder.py
+
+ENV HF_HUB_OFFLINE=1
+
+WORKDIR /app
+CMD ["python", "-u", "/app/handler_decoder.py"]
