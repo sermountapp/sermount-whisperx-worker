@@ -1,4 +1,22 @@
-"""RunPod serverless handler for the PRODUCTION Parakeet image (Dockerfile.parakeet): pass one of
+"""RunPod serverless handler for the TRIAL Parakeet holes image (branch trial/parakeet-holes, never merged;
+sermount-web docs/parakeet-holes-gpu-trial-brief.md). It is the production handler (production/transcribe @
+33861fc) plus ONE `options` object with five switches, to find what makes the GPU skip stretches of speech:
+
+    cuda_graphs  true | false            default true  (NeMo greedy_batch TDT decoder's CUDA graphs)
+    strategy     "greedy_batch" | "greedy"   default "greedy_batch" (the restored model's config)
+    tf32         true | false            default: torch 2.12.1's own (matmul off, cuDNN on), untouched
+    piece_secs   300 | 450 | 900         default 900
+    slices       up to 40 [start, end] pairs in seconds: each slice transcribed ALONE, words on the audio clock
+
+No `options` key = the production code path: nothing is changed on the model or on torch.backends. An empty
+options object, a non-object, or any other key is refused (reason "options"); a bad value is refused by name
+(reason "options.<key>"). The result adds one key, "trial": the settings IN EFFECT read back from the model
+and torch.backends after the job, the GPU's name and the torch build. Everything below this paragraph is the
+production docstring.
+
+---
+
+RunPod serverless handler for the PRODUCTION Parakeet image (Dockerfile.parakeet): pass one of
 the two-pass transcription design (sermount-web docs/two-pass-transcription-brief.md, Part W).
 
 One job shape, nothing tunable:
@@ -29,6 +47,7 @@ the URL. NeMo's and Lightning's loggers are pinned to WARNING after import.
 """
 
 import array
+import copy
 import logging
 import math
 import os
@@ -41,7 +60,7 @@ import wave
 
 import requests
 
-IMAGE_TAG = "parakeet-v1.0.0"  # bump with every change to this image; see README "Production Parakeet image"
+IMAGE_TAG = "parakeet-holes-trial-v0.1.0"  # TRIAL image (production was parakeet-v1.0.0); bump with every change
 
 MODEL_DIR = os.environ.get("MODEL_DIR", "/models")
 
@@ -58,7 +77,11 @@ MODEL = {
     "members": ("model_config.yaml", "model_weights.ckpt"),
 }
 SUPPORTED_LANGUAGES = {"en", "es"}
-ALLOWED_KEYS = {"mode", "audio_url", "language", "engine"}
+ALLOWED_KEYS = {"mode", "audio_url", "language", "engine", "options"}
+OPTION_KEYS = ("cuda_graphs", "strategy", "tf32", "piece_secs", "slices")
+STRATEGIES = ("greedy_batch", "greedy")
+PIECE_SECS = (300, 450, 900)
+MAX_SLICES = 40
 
 # The fixed setting (two-pass brief, decisions; trial row parakeet-local-chunk900).
 ATT_CONTEXT = 256
@@ -110,15 +133,49 @@ def _transcribe_failure(reason, started):
     }
 
 
+def validate_options(opts):
+    """The trial switches, each checked; returns a clean dict. Not a dict, empty, or any key outside
+    OPTION_KEYS -> "options"; a bad value -> "options.<key>"."""
+    if not isinstance(opts, dict) or not opts or set(opts) - set(OPTION_KEYS):
+        raise TranscribeError("options")
+    out = {}
+    for key in ("cuda_graphs", "tf32"):
+        if key in opts:
+            if not isinstance(opts[key], bool):
+                raise TranscribeError(f"options.{key}")
+            out[key] = opts[key]
+    if "strategy" in opts:
+        if opts["strategy"] not in STRATEGIES:
+            raise TranscribeError("options.strategy")
+        out["strategy"] = opts["strategy"]
+    if "piece_secs" in opts:
+        v = opts["piece_secs"]
+        if isinstance(v, bool) or v not in PIECE_SECS:
+            raise TranscribeError("options.piece_secs")
+        out["piece_secs"] = int(v)
+    if "slices" in opts:
+        sl = opts["slices"]
+        if not isinstance(sl, list) or not 1 <= len(sl) <= MAX_SLICES:
+            raise TranscribeError("options.slices")
+        clean = []
+        for pair in sl:
+            if (not isinstance(pair, (list, tuple)) or len(pair) != 2
+                    or any(isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) for x in pair)
+                    or not 0 <= pair[0] < pair[1]):
+                raise TranscribeError("options.slices")
+            clean.append([float(pair[0]), float(pair[1])])
+        out["slices"] = clean
+    return out
+
+
 def validate_input(job_input):
-    """Return (audio_url, language) or raise TranscribeError. Nothing is tunable: an `options`
-    key, whatever it holds, is refused; so is any key the contract does not name."""
+    """Return (audio_url, language, options or None) or raise TranscribeError. The production contract
+    plus one `options` object (validate_options); any other key is refused."""
     if not isinstance(job_input, dict):
         raise TranscribeError("input")
     if job_input.get("mode") != "transcribe":
         raise TranscribeError("mode")
-    if "options" in job_input:
-        raise TranscribeError("options")
+    opts = validate_options(job_input["options"]) if "options" in job_input else None
     if set(job_input) - ALLOWED_KEYS:
         raise TranscribeError("input")
     if "engine" in job_input and job_input["engine"] != ENGINE:
@@ -131,7 +188,7 @@ def validate_input(job_input):
         raise TranscribeError("input")
     if language.lower() not in SUPPORTED_LANGUAGES:
         raise TranscribeError("language")
-    return audio_url, language.lower()
+    return audio_url, language.lower(), opts
 
 
 def _download(url, dest):
@@ -199,7 +256,7 @@ def _get_model():
         model.eval()
         model.change_attention_model("rel_pos_local_attn", [ATT_CONTEXT, ATT_CONTEXT])
         _quiet_nemo()  # restore and the attention change can re-create handlers; pin again
-        _LOADED.update(model=model, device=device)
+        _LOADED.update(model=model, device=device, decoding_cfg=copy.deepcopy(model.cfg.decoding))
     return _LOADED["model"]
 
 
@@ -210,6 +267,93 @@ def _decoder_settings(model):
     inner = getattr(getattr(model, "decoding", None), "decoding", None)
     return {"decoding_strategy": cfg.strategy,
             "loop_labels": getattr(inner, "decoding_computer", None) is not None}
+
+
+DEFAULT_DECODING = ("greedy_batch", True)  # (strategy, CUDA graphs allowed): the restored model's own state
+_TORCH_DEFAULTS = {}  # torch.backends TF32 flags as torch set them, read once before any job touches them
+
+
+def _torch_defaults():
+    import torch
+
+    if not _TORCH_DEFAULTS:
+        _TORCH_DEFAULTS.update(matmul=torch.backends.cuda.matmul.allow_tf32, cudnn=torch.backends.cudnn.allow_tf32)
+    return _TORCH_DEFAULTS
+
+
+def apply_options(model, opts):
+    """Put the model and torch.backends in the state this job asks for. No options: only a model a
+    previous job changed is put back (the decoder rebuilt from the config snapshot taken at restore) and
+    torch's TF32 flags are reset to torch's own; a fresh worker is not touched at all, so the first job
+    with no options is exactly the production path. NeMo: change_decoding_strategy() rebuilds the
+    decoder and writes cfg.decoding (rnnt_bpe_models.py:387-436); transcribe(timestamps=True) only
+    rebuilds from that same cfg (rnnt_models.py:292-315); the encoder's local attention is untouched
+    (mixins.py:523-566 changes the encoder only)."""
+    import torch
+
+    opts = opts or {}
+    want = (opts.get("strategy", DEFAULT_DECODING[0]), opts.get("cuda_graphs", DEFAULT_DECODING[1]))
+    _LOADED["touched"] = True
+    if want != _LOADED.get("decoding_state", DEFAULT_DECODING):
+        cfg = copy.deepcopy(_LOADED["decoding_cfg"])
+        try:
+            from omegaconf import DictConfig, open_dict
+        except ImportError:  # the shape tests run without omegaconf
+            DictConfig, open_dict = (), None
+        ctx = open_dict(cfg) if isinstance(cfg, DictConfig) else _nullctx()
+        with ctx:
+            cfg.strategy = want[0]
+            cfg.greedy.use_cuda_graph_decoder = want[1]
+        model.change_decoding_strategy(cfg, verbose=False)
+        _LOADED["decoding_state"] = want
+    d = _torch_defaults()
+    tf32 = opts.get("tf32")
+    matmul, cudnn = (tf32, tf32) if tf32 is not None else (d["matmul"], d["cudnn"])
+    if (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32) != (matmul, cudnn):
+        torch.backends.cuda.matmul.allow_tf32 = matmul
+        torch.backends.cudnn.allow_tf32 = cudnn
+
+
+class _nullctx:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _flag(obj, *path):
+    for name in path:
+        obj = getattr(obj, name, None)
+    return None if obj is None else bool(obj)
+
+
+def trial_readback(model, opts, piece_secs):
+    """The settings IN EFFECT, read from the model and torch after the job, never echoed from the input."""
+    import torch
+
+    inner = getattr(getattr(model, "decoding", None), "decoding", None)
+    computer = getattr(inner, "decoding_computer", None)
+    mode = getattr(computer, "cuda_graphs_mode", None)
+    gpu = None
+    try:
+        gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
+    except Exception:  # noqa: BLE001 (telemetry only)
+        pass
+    return {
+        "options": opts or {},
+        "decoding_strategy": str(model.cfg.decoding.strategy),
+        "decoder_class": type(inner).__name__ if inner is not None else None,
+        "cuda_graphs_allowed": bool(getattr(computer, "allow_cuda_graphs", False)) if computer is not None else None,
+        "cuda_graphs_mode": (getattr(mode, "value", None) or str(mode)) if mode is not None else None,
+        "tf32_matmul": _flag(torch, "backends", "cuda", "matmul", "allow_tf32"),
+        "tf32_cudnn": _flag(torch, "backends", "cudnn", "allow_tf32"),
+        "cudnn_benchmark": _flag(torch, "backends", "cudnn", "benchmark"),
+        "float32_matmul_precision": getattr(torch, "get_float32_matmul_precision", lambda: None)(),
+        "piece_secs": piece_secs,
+        "gpu_name": gpu,
+        "torch": getattr(torch, "__version__", None),
+    }
 
 
 def _hop_energies(src, first, count, hop):
@@ -346,11 +490,12 @@ def _gpu_allocated_mb():
     return None
 
 
-def transcribe(wav_path):
+def transcribe(wav_path, piece_secs=None):
     """Parakeet on the fixed setting: pieces of at most CHUNK_SECS cut in pauses, each
-    transcribed at local attention [256, 256], words and segments shifted by the piece's start."""
+    transcribed at local attention [256, 256], words and segments shifted by the piece's start.
+    Trial: piece_secs replaces CHUNK_SECS for this job only."""
     model = _get_model()
-    pieces = _cut_wav(wav_path, CHUNK_SECS, os.path.dirname(wav_path))
+    pieces = _cut_wav(wav_path, piece_secs or CHUNK_SECS, os.path.dirname(wav_path))
     segments, words, empty, piece_peaks, piece_allocated = [], [], 0, [], []
     t0 = time.monotonic()
     for path, offset in pieces:
@@ -371,7 +516,7 @@ def transcribe(wav_path):
     settings = {
         "attention": "local", "att_context": ATT_CONTEXT,
         "self_attention_model": "rel_pos_local_attn", "att_context_size": [ATT_CONTEXT, ATT_CONTEXT],
-        "chunk_secs": CHUNK_SECS, "chunk_cut_mode": "quiet",
+        "chunk_secs": piece_secs or CHUNK_SECS, "chunk_cut_mode": "quiet",
         "chunks": len(pieces), "chunk_cuts": [round(o, 3) for _, o in pieces[1:]], "empty_chunks": empty,
         "piece_peak_gpu_mb": piece_peaks, "piece_allocated_gpu_mb": piece_allocated,
         "boost": "off",
@@ -379,6 +524,34 @@ def transcribe(wav_path):
         "decoding": "TDT greedy (model config)", "timestamps": True, "batch_size": 1,
     }
     return segments, words, settings, transcribe_ms
+
+
+def transcribe_slices(wav_path, slices, duration):
+    """Each [start, end] cut from the decoded 16 kHz mono WAV (frame-exact, the same file ffmpeg decoded
+    for the whole-sermon path) and transcribed ALONE as its own input; words and segments moved onto
+    the audio clock. A slice with no words gives empty lists, not a failed job."""
+    model = _get_model()
+    out = []
+    with wave.open(wav_path, "rb") as src:
+        params, rate, total = src.getparams(), src.getframerate(), src.getnframes()
+        for i, (start, end) in enumerate(slices):
+            stop = max(start, min(end, duration))  # a slice past the end of the audio is empty, never end < start
+            first, last = min(total, int(round(start * rate))), min(total, int(round(stop * rate)))
+            row = {"start": round(start, 3), "end": round(stop, 3), "segments": [], "words": []}
+            if last > first:
+                path = os.path.join(os.path.dirname(wav_path), f"slice{i:03d}.wav")
+                src.setpos(first)
+                with wave.open(path, "wb") as dst:
+                    dst.setparams(params)
+                    dst.writeframes(src.readframes(last - first))
+                try:
+                    hyp = _first_hypothesis(model.transcribe([path], batch_size=1, timestamps=True, verbose=False))
+                    segs, wds = hypothesis_output(hyp)
+                    row["segments"], row["words"] = _shift(segs, wds, first / float(rate))
+                except TranscribeError:
+                    pass
+            out.append(row)
+    return out
 
 
 def _versions():
@@ -408,7 +581,7 @@ def run_transcribe(job_input):
     started = time.monotonic()
     tmp = None
     try:
-        audio_url, language = validate_input(job_input)
+        audio_url, language, opts = validate_input(job_input)
 
         tmp = tempfile.mkdtemp(prefix="transcribe-")
         src = os.path.join(tmp, "audio")
@@ -422,7 +595,26 @@ def run_transcribe(job_input):
             raise TranscribeError("audio")
 
         _gpu_peak_reset()
-        segments, words, settings, transcribe_ms = transcribe(wav_path)
+        model = _get_model()
+        if opts is not None or _LOADED.get("touched"):
+            apply_options(model, opts)
+        piece_secs = (opts or {}).get("piece_secs")
+        if opts and "slices" in opts:
+            t1 = time.monotonic()
+            sliced = transcribe_slices(wav_path, opts["slices"], duration)
+            exec_ms = int((time.monotonic() - started) * 1000)
+            n_words = sum(len(r["words"]) for r in sliced)
+            log.info("slices=%d words=%d audio_s=%.1f exec_ms=%d", len(sliced), n_words, duration, exec_ms)
+            return {"transcribed": True, "reason": None, "engine": ENGINE, "engine_id": f"nemo/{ENGINE}@{IMAGE_TAG}",
+                    "model": ENGINE, "language": language, "detected_language": None, "segments": [], "words": [],
+                    "slices": sliced, "settings": {"language_source": "job", "device": _LOADED["device"],
+                                                   "model_revision": MODEL["revision"],
+                                                   "peak_gpu_mem_mb": _gpu_peak_mb()},
+                    "versions": _versions(), "image_tag": IMAGE_TAG, "exec_ms": exec_ms, "download_ms": download_ms,
+                    "segment_count": 0, "word_count": n_words, "scored_count": 0, "audio_secs": round(duration, 3),
+                    "words_synthesised": 0, "transcribe_ms": int((time.monotonic() - t1) * 1000), "align_ms": 0,
+                    "trial": trial_readback(model, opts, None)}
+        segments, words, settings, transcribe_ms = transcribe(wav_path, piece_secs)
         settings = {**settings, "language_source": "job", "device": _LOADED["device"],
                     "restored_from": "build-time extracted .nemo directory",
                     "model_revision": MODEL["revision"],
@@ -457,6 +649,7 @@ def run_transcribe(job_input):
             "words_synthesised": 0,
             "transcribe_ms": transcribe_ms,
             "align_ms": 0,
+            "trial": trial_readback(_LOADED["model"], opts, piece_secs or CHUNK_SECS),
         }
     except TranscribeError as exc:
         log.info("not transcribed reason=%s", exc.reason)

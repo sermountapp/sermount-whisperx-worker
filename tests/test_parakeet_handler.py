@@ -33,7 +33,7 @@ JOB = {"mode": "transcribe", "audio_url": URL, "language": "en"}
 RESULT_KEYS = {"transcribed", "reason", "engine", "engine_id", "model", "language", "detected_language",
                "segments", "words", "settings", "versions", "image_tag", "exec_ms", "download_ms",
                "segment_count", "word_count", "scored_count", "audio_secs", "words_synthesised",
-               "transcribe_ms", "align_ms"}
+               "transcribe_ms", "align_ms", "trial"}  # trial branch: + "trial" (settings in effect)
 FAILURE_KEYS = {"transcribed", "reason", "engine", "segments", "words", "model", "image_tag", "exec_ms"}
 SETTINGS_KEYS = {"attention", "att_context", "self_attention_model", "att_context_size", "chunk_secs",
                  "chunk_cut_mode", "chunks", "chunk_cuts", "empty_chunks", "piece_peak_gpu_mb",
