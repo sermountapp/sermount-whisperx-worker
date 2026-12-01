@@ -192,9 +192,24 @@ Pass one of the two-pass transcription design. Files: `Dockerfile.parakeet`, `ha
   read from torch (`cuda_arch`) and this range. NeMo's own `cu12` extra pins 2.12.0+cu126
   (sm_50..sm_90, crash-loops on Blackwell) and PyTorch publishes no 2.12.x cu128 wheel, so the lock
   is resolved without that extra and pins its other two requirements by hand.
-- **Known limit:** Parakeet can drop speech that follows a pause after earlier speech in the same
-  input (sermon 6 lost its last 12.6 s; that stretch transcribes on its own). Pass two, the
-  reference decoder, restores it; this image does not patch it.
+- **Second listen (v1.1.0, always on, no switch):** Parakeet can skip a whole stretch of plain
+  speech in context and write it in full when it hears the stretch alone (sermon 14: four stretches,
+  the same on every GPU run; sermon 6: its last 12.6 s). After the whole run, every gap of **3.0 s or
+  more** between words, plus the head and the tail gap, is cut frame-exact from the decoded WAV
+  twice, padded **2 s and 5 s** (clamped to the audio), each slice transcribed alone with the same
+  model call. **Rule D** (`keep_rule_d`, pure, no torch): candidates are the 2 s slice's words
+  starting inside the gap; drop runs of 3+ on one start time; drop a candidate equal to the whole
+  run's neighbour word within 0.3 s of its start; align the full 2 s and 5 s lists and keep ALL the
+  remaining candidates if at least half are in equal blocks, else none. Words are normalised lower
+  case, punctuation removed, apostrophes kept, accents kept, no filler list. Kept words are inserted
+  at the gap's place (the whole run's words are never reordered) and become one new segment per gap.
+  **Limits:** 200 gaps and 30 min of gap audio per job, longest gaps first; a gap over 890 s
+  (900 s piece size minus the 5 s padding each side) is skipped; skips are counted. **Report:**
+  top-level `second_listen` with `gaps_found / listened / skipped (and why) / kept`, `words_kept`,
+  `words_dropped_by_order`, `ms`, and per gap start, end, kind, candidates, confirmed share and words
+  kept; counts only, never text. **It never fails a job:** any error returns the whole run's result
+  unchanged with `second_listen.error` set. The rule was fitted on 47 gaps of sermons 14, 38 and 6
+  (sermount-web `docs/bake-off/parakeet-second-listen.md`).
 - **Changing the lock:** re-resolve the whole file, never one line: in `python:3.12-slim`
   linux/amd64, `pip install --dry-run --ignore-installed --report report.json
   --extra-index-url https://download.pytorch.org/whl/cu129 "nemo-toolkit[asr]==3.0.0"

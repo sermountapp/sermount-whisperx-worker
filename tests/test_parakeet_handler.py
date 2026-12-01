@@ -33,7 +33,7 @@ JOB = {"mode": "transcribe", "audio_url": URL, "language": "en"}
 RESULT_KEYS = {"transcribed", "reason", "engine", "engine_id", "model", "language", "detected_language",
                "segments", "words", "settings", "versions", "image_tag", "exec_ms", "download_ms",
                "segment_count", "word_count", "scored_count", "audio_secs", "words_synthesised",
-               "transcribe_ms", "align_ms"}
+               "transcribe_ms", "align_ms", "second_listen"}
 FAILURE_KEYS = {"transcribed", "reason", "engine", "segments", "words", "model", "image_tag", "exec_ms"}
 SETTINGS_KEYS = {"attention", "att_context", "self_attention_model", "att_context_size", "chunk_secs",
                  "chunk_cut_mode", "chunks", "chunk_cuts", "empty_chunks", "piece_peak_gpu_mb",
@@ -70,6 +70,14 @@ class FakeModel:
         logging.getLogger("nemo_logger").warning("a warning with no text")
         if self.fake.mode == "raise":
             raise RuntimeError("CUDA out of memory")
+        if self.fake.mode == "script":
+            # fake.script(basename, wav seconds) -> [(word, start, end)] relative to the file, or raise
+            with wave.open(audio[0], "rb") as w:
+                secs = w.getnframes() / float(w.getframerate())
+            got = self.fake.script(os.path.basename(audio[0]), secs)
+            ws = [{"word": t, "start": a, "end": b} for t, a, b in got]
+            seg = [{"segment": " ".join(t for t, _a, _b in got), "start": got[0][1], "end": got[-1][2]}] if got else []
+            return [FakeHyp(" ".join(t for t, _a, _b in got), {"word": ws, "segment": seg})]
         if self.fake.mode == "no_words":
             return [FakeHyp(hyp["text"], {"word": [], "segment": hyp["timestamp"]["segment"]})]
         if self.fake.mode == "per_chunk":
@@ -89,6 +97,7 @@ class FakeNemo:
     def __init__(self):
         self.mode = "ok"
         self.silent_chunk = None
+        self.script = None
         self.restores = []
         self.model = None
         self.nemo_levels = []
@@ -458,3 +467,204 @@ def test_bake_checks_size_hash_and_members_then_drops_the_archive(tmp_path):
 
 def test_the_bake_defaults_to_the_one_parakeet_pin():
     assert download_models_parakeet.bake.__defaults__[:2] == (handler_parakeet.ENGINE, handler_parakeet.MODEL)
+
+
+# ── the second listen (v1.1.0, rule D; sermount-web docs/parakeet-second-listen-worker-brief.md) ──────
+
+P = handler_parakeet
+
+
+def W(t, a, b=None):
+    return {"w": t, "start": a, "end": a + 0.3 if b is None else b, "score": None}
+
+
+def test_v1_1_0_and_the_measured_constants():
+    assert P.IMAGE_TAG == "parakeet-v1.1.0"
+    assert (P.SL_GAP_MIN, P.SL_PADS, P.SL_STACK, P.SL_ECHO_SECS, P.SL_SHARE) == (3.0, (2.0, 5.0), 3, 0.3, 0.5)
+    assert (P.SL_MAX_GAPS, P.SL_MAX_GAP_SECS, P.SL_MAX_ONE_GAP) == (200, 1800.0, 890)
+
+
+def test_the_normaliser_is_the_simple_one_with_no_filler_list():
+    assert [P.sl_key(t) for t in ("Hello,", "it’s", "¿Él?", "Um,", "mmm.", "--")] == \
+        ["hello", "it's", "él", "um", "mmm", ""]
+
+
+def test_find_gaps_takes_head_inner_and_tail_with_the_insert_place():
+    words = [W("a", 3.5, 4.0), W("b", 4.2, 4.5), W("c", 9.0, 9.5)]
+    gaps = P.find_gaps(words, 14.0)
+    assert gaps == [{"kind": "head", "start": 0.0, "end": 3.5, "at": 0},
+                    {"kind": "inner", "start": 4.5, "end": 9.0, "at": 2},
+                    {"kind": "tail", "start": 9.5, "end": 14.0, "at": 3}]
+    assert P.find_gaps([W("a", 2.9, 3.0), W("b", 5.9, 6.0)], 8.9) == []          # 2.9 s each: under 3 s
+    assert P.find_gaps([], 100.0) == []
+
+
+def test_plan_gaps_skips_the_too_long_then_takes_the_longest_within_both_limits_in_time_order():
+    g = lambda a, n: {"kind": "inner", "start": float(a), "end": float(a + n), "at": 0}
+    gaps = [g(0, 10), g(100, 900), g(2000, 4), g(3000, 30), g(4000, 20)]
+    take, skipped = P.plan_gaps(gaps, max_gaps=2, max_secs=45.0, max_one=890)
+    assert [x["start"] for x in take] == [0.0, 3000.0]   # 900 too long; 30 taken; 20 passes 45 s; 10 taken; 4 over 2
+    assert skipped == {"too_long": 1, "over_count": 1, "over_secs": 1}
+    take, skipped = P.plan_gaps(gaps)
+    assert len(take) == 4 and skipped == {"too_long": 1, "over_count": 0, "over_secs": 0}
+
+
+def _d(near, far, before=None, after=None, gap=None):
+    return P.keep_rule_d(gap or {"start": 10.0, "end": 15.0}, near, far, before, after)
+
+
+def test_rule_d_step1_candidates_start_inside_the_gap():
+    near = [W("out", 9.99), W("in", 10.0), W("last", 14.99), W("after", 15.0)]
+    kept, cands, share = _d(near, list(near))
+    assert [w["w"] for w in kept] == ["in", "last"] and cands == 2 and share == 1.0
+
+
+def test_rule_d_step2_drops_a_stack_of_three_on_one_start():
+    near = [W(t, 11.0) for t in ("then", "we're", "going")] + [W("real", 12.0)]
+    assert [w["w"] for w in _d(near, list(near))[0]] == ["real"]
+    pair = [W("a", 11.0), W("b", 11.0)]
+    assert [w["w"] for w in _d(pair, list(pair))[0]] == ["a", "b"]
+
+
+def test_rule_d_step3_drops_an_echo_of_the_neighbour_within_a_third_of_a_second():
+    near = [W("real", 12.0), W("Submission", 14.75)]
+    assert [w["w"] for w in _d(near, list(near), after=W("submission", 15.04))[0]] == ["real"]
+    assert [w["w"] for w in _d(near, list(near), after=W("submission", 15.1))[0]] == ["real", "Submission"]
+    assert [w["w"] for w in _d([W("That.", 10.05), W("real", 12.0)], [W("real", 12.0)],
+                               before=W("that", 9.9))[0]] == ["real"]
+
+
+def test_rule_d_step4_keeps_all_or_none_on_the_confirmed_share_of_the_full_lists():
+    near = [W("x", 8.0), W("a", 11.0), W("b", 12.0), W("c", 13.0), W("d", 14.0)]
+    kept, _c, share = _d(near, [W("x", 8.0), W("a", 11.0), W("b", 12.0)])
+    assert share == 0.5 and [w["w"] for w in kept] == ["a", "b", "c", "d"]
+    kept, _c, share = _d(near, [W("x", 8.0), W("a", 11.0)])
+    assert share == 0.25 and kept == []
+    assert _d([W("x", 8.0)], [W("x", 8.0)]) == ([], 0, None)
+
+
+def test_rule_d_steps_run_in_order_dropped_words_do_not_count_toward_the_share():
+    near = [W(t, 11.0) for t in ("p", "q", "r")] + [W("real", 12.0), W("You", 14.9)]
+    far = [W("p", 11.0), W("q", 11.0), W("r", 11.0), W("You", 14.9)]
+    assert _d(near, far, after=W("you", 15.0)) == ([], 5, 0.0)
+
+
+def test_rule_d_keeps_fillers_both_listens_agree_on():
+    assert [w["w"] for w in _d([W("um", 11.0)], [W("um", 11.0), W("Send", 13.0)])[0]] == ["um"]
+
+
+def test_merge_inserts_at_the_gap_never_reorders_and_guards_the_order():
+    words = [W("a", 1.0, 2.0), W("b", 6.0, 6.5), W("z", 0.5, 0.8)]       # deliberately out of order: kept as is
+    segs = [{"start": 1.0, "end": 2.0, "text": "a"}, {"start": 6.0, "end": 6.5, "text": "b"}]
+    gap = {"kind": "inner", "start": 2.0, "end": 6.0, "at": 1}
+    out_w, out_s, dropped = P.merge_second_listen(words, segs, [(gap, [W("y", 3.0), W("x", 2.5), W("late", 6.2)])])
+    assert [w["w"] for w in out_w] == ["a", "x", "y", "b", "z"] and dropped == 1
+    assert out_s[1] == {"start": 2.5, "end": 3.3, "text": "x y"} and len(out_s) == 3
+    assert set(out_w[1]) == {"w", "start", "end", "score"} and out_w[1]["score"] is None
+    same_w, same_s, d0 = P.merge_second_listen(words, segs, [(gap, [])])
+    assert same_w == words and same_s == segs and d0 == 0
+    assert [w["w"] for w in words] == ["a", "b", "z"]                       # inputs untouched
+
+
+def _script_job(env, monkeypatch, whole, slices, duration=11.0):
+    """whole: the whole run's words; slices(name, secs) -> words for listenNNN.wav files."""
+    env.fake.mode = "script"
+    env.fake.script = lambda name, secs: whole if name.startswith("chunk") else slices(name, secs)
+    monkeypatch.setattr(handler_parakeet, "_decode", lambda src, dest: (shutil.copyfile(src, dest), duration)[1])
+    return handler_parakeet.handler(_job())
+
+
+def test_a_skipped_stretch_is_heard_again_and_kept_in_place(env, monkeypatch):
+    whole = [("And", 0.2, 0.5), ("so", 0.6, 0.9), ("country.", 5.0, 5.4), ("Ask", 5.6, 5.9), ("not.", 6.0, 6.3)]
+    # gap 0.9-5.0: the 2 s slice is 0.0-7.0 and the 5 s slice 0.0-10.0, both starting at 0 on the audio clock
+    def slices(name, secs):
+        if name not in ("listen000.wav", "listen001.wav"):          # the tail gap's two slices hear nothing
+            return []
+        lost = [("my", 1.5, 1.8), ("fellow", 1.9, 2.3), ("Americans,", 2.4, 3.0)]
+        return [("And", 0.2, 0.5), ("so,", 0.6, 0.9)] + lost + [("country.", 5.01, 5.4)]
+    out = _script_job(env, monkeypatch, whole, slices)
+    assert out["transcribed"] is True
+    assert [w["w"] for w in out["words"]] == ["And", "so", "my", "fellow", "Americans,", "country.", "Ask", "not."]
+    assert out["word_count"] == 8 and out["segment_count"] == 2
+    assert [s["text"] for s in out["segments"]][1] == "my fellow Americans,"
+    sl = out["second_listen"]
+    assert (sl["gaps_found"], sl["gaps_listened"], sl["gaps_kept"], sl["words_kept"], sl["error"]) == (2, 2, 1, 3, None)
+    g = sl["gaps"][0]
+    assert (g["start"], g["end"], g["kind"], g["candidates"], g["confirmed_share"], g["words_kept"]) == \
+        (0.9, 5.0, "inner", 3, 1.0, 3)
+    assert sl["gaps"][1]["kind"] == "tail" and sl["gaps"][1]["words_kept"] == 0     # 6.3 to 11.0
+    assert "my" not in json.dumps(sl) and "fellow" not in json.dumps(sl).lower()      # counts only, never text
+    joined = "\n".join(env.log.messages).lower()
+    assert "fellow" not in joined and "americans" not in joined and "second_listen gaps_found=2" in joined
+    listens = [c["audio"][0] for c in env.fake.model.transcribe_calls if "listen" in c["audio"][0]]
+    assert len(listens) == 4 and all(set(c) == {"audio", "batch_size", "timestamps", "verbose"}
+                                     for c in env.fake.model.transcribe_calls)
+    assert len(env.made) == 1 and not os.path.exists(env.made[0])
+
+
+def test_the_slices_are_cut_padded_2_and_5_s_and_clamped(env, monkeypatch):
+    whole = [("a", 0.2, 0.5), ("b", 5.0, 5.4), ("c", 10.6, 10.9)]
+    seen = []
+
+    def slices(name, secs):
+        seen.append(round(secs, 2))
+        return []
+    out = _script_job(env, monkeypatch, whole, slices)
+    # gap 0.5-5.0 -> 0.0-7.0 and 0.0-10.0; gap 5.4-10.6 -> 3.4-11.0 (clamped) and 0.4-11.0
+    assert seen == [7.0, 10.0, 7.6, 10.6] and out["second_listen"]["gaps_kept"] == 0
+    assert [w["w"] for w in out["words"]] == ["a", "b", "c"]
+
+
+def test_a_gap_kept_by_nobody_leaves_the_whole_run_exactly_as_it_was(env, monkeypatch):
+    whole = [("a", 0.2, 0.5), ("b", 5.0, 5.4)]
+    out = _script_job(env, monkeypatch, whole, lambda n, s: [("then", 1.0, 1.1), ("we", 1.0, 1.1), ("go", 1.0, 1.1)])
+    assert [(w["w"], w["start"]) for w in out["words"]] == [("a", 0.2), ("b", 5.0)]
+    assert out["second_listen"]["words_kept"] == 0 and out["second_listen"]["gaps"][0]["candidates"] == 3
+
+
+def test_it_can_never_fail_the_job_the_result_is_the_whole_runs_apart_from_the_error(env, monkeypatch):
+    whole = [("a", 0.2, 0.5), ("b", 5.0, 5.4)]
+    captured = []
+    real = handler_parakeet.with_second_listen
+
+    def spy(result, *args):
+        captured.append(json.loads(json.dumps(result)))
+        return real(result, *args)
+    monkeypatch.setattr(handler_parakeet, "with_second_listen", spy)
+
+    def boom(name, secs):
+        raise RuntimeError("CUDA out of memory in a slice")
+    out = _script_job(env, monkeypatch, whole, boom)
+    assert out["transcribed"] is True and out["second_listen"] == {"rule": "D", "error": "RuntimeError"}
+    rest = {k: v for k, v in out.items() if k != "second_listen"}
+    assert json.dumps(rest, sort_keys=True) == json.dumps(captured[0], sort_keys=True)       # byte-equal
+    env.fake.script = lambda name, secs: whole if name.startswith("chunk") else []
+    for bad in ("find_gaps", "plan_gaps", "keep_rule_d", "merge_second_listen"):
+        original = getattr(handler_parakeet, bad)
+        setattr(handler_parakeet, bad, lambda *a, **k: 1 / 0)
+        try:
+            captured.clear()
+            out = handler_parakeet.handler(_job())
+        finally:
+            setattr(handler_parakeet, bad, original)
+        assert out["transcribed"] is True and out["second_listen"] == {"rule": "D", "error": "ZeroDivisionError"}
+        assert {k: v for k, v in out.items() if k != "second_listen"} == captured[0]
+
+
+def test_a_whole_run_failure_still_fails_as_before(env):
+    env.fake.mode = "no_words"
+    out = handler_parakeet.handler(_job())
+    assert (out["transcribed"], out["reason"]) == (False, "timestamps") and "second_listen" not in out
+
+
+def test_the_rule_and_the_gap_finder_import_no_torch_or_nemo():
+    import ast
+    tree = ast.parse(_read("handler_parakeet.py"))
+    pure = {"sl_key", "find_gaps", "plan_gaps", "slice_span", "_drop_stacks", "_confirmed", "keep_rule_d",
+            "neighbours", "merge_second_listen"}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in pure:
+            names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+            mods = {a.name for n in ast.walk(node) if isinstance(n, (ast.Import, ast.ImportFrom))
+                    for a in n.names} | {n.module for n in ast.walk(node) if isinstance(n, ast.ImportFrom)}
+            assert not ({"torch", "nemo", "_get_model", "open", "wave"} & (names | mods)), node.name
