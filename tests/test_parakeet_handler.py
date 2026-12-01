@@ -499,12 +499,15 @@ def test_find_gaps_takes_head_inner_and_tail_with_the_insert_place():
     assert P.find_gaps([], 100.0) == []
 
 
-def test_plan_gaps_skips_the_too_long_then_takes_the_longest_within_both_limits_in_time_order():
+def test_plan_gaps_skips_the_too_long_then_takes_the_shortest_within_both_limits_in_time_order():
     g = lambda a, n: {"kind": "inner", "start": float(a), "end": float(a + n), "at": 0}
     gaps = [g(0, 10), g(100, 900), g(2000, 4), g(3000, 30), g(4000, 20)]
     take, skipped = P.plan_gaps(gaps, max_gaps=2, max_secs=45.0, max_one=890)
-    assert [x["start"] for x in take] == [0.0, 3000.0]   # 900 too long; 30 taken; 20 passes 45 s; 10 taken; 4 over 2
-    assert skipped == {"too_long": 1, "over_count": 1, "over_secs": 1}
+    assert [x["start"] for x in take] == [0.0, 2000.0]   # 900 too long; 4 and 10 taken; 20 and 30 over the count
+    assert skipped == {"too_long": 1, "over_count": 2, "over_secs": 0}
+    take, skipped = P.plan_gaps(gaps, max_gaps=3, max_secs=20.0, max_one=890)
+    assert [x["start"] for x in take] == [0.0, 2000.0]   # 4 + 10 = 14 s; 20 and 30 would pass 20 s
+    assert skipped == {"too_long": 1, "over_count": 0, "over_secs": 2}
     take, skipped = P.plan_gaps(gaps)
     assert len(take) == 4 and skipped == {"too_long": 1, "over_count": 0, "over_secs": 0}
 

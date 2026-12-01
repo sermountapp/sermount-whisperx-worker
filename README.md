@@ -203,7 +203,8 @@ Pass one of the two-pass transcription design. Files: `Dockerfile.parakeet`, `ha
   remaining candidates if at least half are in equal blocks, else none. Words are normalised lower
   case, punctuation removed, apostrophes kept, accents kept, no filler list. Kept words are inserted
   at the gap's place (the whole run's words are never reordered) and become one new segment per gap.
-  **Limits:** 200 gaps and 30 min of gap audio per job, longest gaps first; a gap over 890 s
+  **Limits:** 200 gaps and 30 min of gap audio per job, shortest gaps first (speech holes are short;
+  long gaps in a music-heavy recording are the music); a gap over 890 s
   (900 s piece size minus the 5 s padding each side) is skipped; skips are counted. **Report:**
   top-level `second_listen` with `gaps_found / listened / skipped (and why) / kept`, `words_kept`,
   `words_dropped_by_order`, `ms`, and per gap start, end, kind, candidates, confirmed share and words

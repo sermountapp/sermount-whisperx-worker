@@ -426,10 +426,11 @@ def find_gaps(words, duration, min_gap=SL_GAP_MIN):
 
 def plan_gaps(gaps, max_gaps=SL_MAX_GAPS, max_secs=SL_MAX_GAP_SECS, max_one=SL_MAX_ONE_GAP):
     """(gaps to listen to, in time order; skipped counts). A gap longer than max_one is skipped; then the
-    longest gaps are taken first while at most max_gaps gaps and max_secs seconds of gap audio fit."""
+    SHORTEST gaps are taken first while at most max_gaps gaps and max_secs seconds of gap audio fit: the
+    measured speech holes are 3 to 20 s, and in a recording full of music the long gaps are the music."""
     skipped = {"too_long": 0, "over_count": 0, "over_secs": 0}
     take, total = [], 0.0
-    for g in sorted(gaps, key=lambda g: (-(g["end"] - g["start"]), g["start"])):
+    for g in sorted(gaps, key=lambda g: (g["end"] - g["start"], g["start"])):
         length = g["end"] - g["start"]
         if length > max_one:
             skipped["too_long"] += 1
